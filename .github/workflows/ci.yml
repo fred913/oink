@@ -44,7 +44,9 @@ jobs:
     env:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
-      RUST_TEST_THREADS: '4'
+      # The Intel runner shares two build cores across multi-node loopback fixtures.
+      # Keep less simultaneous test load so pairing deadlines remain meaningful.
+      RUST_TEST_THREADS: ${{ matrix.os == 'macos-15-intel' && '2' || '4' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
