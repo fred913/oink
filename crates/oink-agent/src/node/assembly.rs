@@ -3,7 +3,7 @@ use super::*;
 use crate::config_module::{ConfigDeps, ConfigModule};
 use crate::threads::input::{InputCommand, InputSnapshots, InputThread};
 use oink_foundation::realtime::Tier;
-use oink_network::link::{LinkConfig, LinkLayer};
+use oink_network::link::{LinkConfig, LinkLayer, LinkPolicies};
 
 impl Node {
     #[cfg(test)]
@@ -33,6 +33,7 @@ impl Node {
             self.id(),
         )
         .context("read group state before sharing")?;
+        let link_policies = LinkPolicies::load(&self.inner.data_dir, self.id())?;
         if components.companions
             && let Some(backend) = &self.inner.display_backend
         {
@@ -54,15 +55,18 @@ impl Node {
                 )
                 .context("persist initial screen preferences")?;
         }
-        let (links, config_port) = LinkLayer::start(LinkConfig {
-            profile,
-            identity: self.inner.identity.clone(),
-            boot: self.inner.boot,
-            bind: (self.inner.network.bind_ip, self.inner.network.port).into(),
-            // Selected from the loaded two-tier measurements on native systems.
-            // The network owner still enforces every class/round time budget.
-            tier: Tier::Realtime,
-        })
+        let (links, config_port) = LinkLayer::start_with_policies(
+            LinkConfig {
+                profile,
+                identity: self.inner.identity.clone(),
+                boot: self.inner.boot,
+                bind: (self.inner.network.bind_ip, self.inner.network.port).into(),
+                // Selected from the loaded two-tier measurements on native systems.
+                // The network owner still enforces every class/round time budget.
+                tier: Tier::Realtime,
+            },
+            link_policies,
+        )
         .await
         .context("bind backend network")?;
         if self.inner.native_surfaces {

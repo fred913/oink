@@ -155,6 +155,7 @@ fn transport(
     build().map_err(|e| crate::NetError::Endpoint(e.to_string()))
 }
 pub(super) async fn run(
+    core: Core,
     config: LinkConfig,
     udp_socket: std::net::UdpSocket,
     credentials: Arc<crate::tls::Credentials>,
@@ -220,7 +221,7 @@ pub(super) async fn run(
         blocked_direct: std::collections::HashSet::new(),
         violations: HashMap::new(),
         started: now,
-        core: Core::new(config.boot),
+        core,
         endpoint,
         send_errors,
         #[cfg(any(target_os = "macos", test))]
@@ -2209,6 +2210,12 @@ impl Network {
             connection.close(0u32.into(), b"identity rejected");
             return false;
         };
+        let remote = connection.remote_address();
+        if !self.core.accepts_direct_endpoint(peer, remote) {
+            tracing::debug!(%peer, %remote, "connection rejected by single-line policy");
+            connection.close(0u32.into(), b"endpoint rejected by link policy");
+            return false;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self.blocked_direct.contains(&peer) {
             connection.close(0u32.into(), b"test direct path unavailable");

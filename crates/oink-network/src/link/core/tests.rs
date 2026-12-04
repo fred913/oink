@@ -1479,3 +1479,52 @@ fn every_dial_that_reaches_ready_is_a_setup_sample() {
         assert!(events.contains(&Measurement::Setup(Outcome::Ready)), "{origin:?}");
     }
 }
+
+#[test]
+fn single_line_ignores_discovered_addresses_and_relay_even_after_reconnect() {
+    let mut r = Rig::new(3);
+    let peer = r.peer(2);
+    let endpoint: SocketAddr = "127.0.0.1:47470".parse().unwrap();
+    let discovered: SocketAddr = "127.0.0.1:47471".parse().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("link-policies.json");
+    std::fs::write(
+        file,
+        serde_json::json!([{"mode": "single", "peer": peer.to_hex(), "endpoint": endpoint}]).to_string(),
+    )
+    .unwrap();
+    r.nodes[0].policies = super::super::LinkPolicies::load(directory.path(), r.peer(0)).unwrap();
+    r.connect(0, 1);
+    r.connect(1, 2);
+    r.pump();
+    r.ready(0, 1);
+    r.ready(1, 2);
+    assert!(r.nodes[0].accepts_direct_endpoint(peer, endpoint));
+    assert!(!r.nodes[0].accepts_direct_endpoint(peer, discovered));
+
+    for origin in [DialOrigin::Initial, DialOrigin::BackgroundRetry] {
+        r.nodes[0].effects.clear();
+        r.nodes[0]
+            .dial(peer, vec![discovered], DialMode::All, origin, r.now)
+            .unwrap();
+        r.nodes[0].update_addresses(peer, vec![discovered], r.now);
+        assert!(matches!(
+            r.nodes[0].effects.pop_front(),
+            Some(Effect::Dial { addresses, .. }) if addresses == [endpoint]
+        ));
+        assert!(r.nodes[0].effects.is_empty());
+        r.nodes[0].dial_done(peer, r.now);
+        assert!(matches!(
+            r.nodes[0].effects.pop_front(),
+            Some(Effect::DialFailed(_, DialFailure::Unreachable))
+        ));
+    }
+
+    let pinned_device = r.peer(0);
+    r.nodes[2]
+        .dial(pinned_device, vec![], DialMode::All, DialOrigin::Initial, r.now)
+        .unwrap();
+    r.pump();
+    assert!(r.nodes[0].peer_link(peer).is_none());
+    assert!(r.nodes[2].peer_link(r.peer(0)).is_none());
+}

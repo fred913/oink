@@ -147,6 +147,7 @@ struct Dial {
 #[derive(Debug)]
 pub(super) struct Core {
     pub boot: Boot,
+    policies: super::LinkPolicies,
     pub links: HashMap<LinkId, Link>,
     candidates: HashMap<ConnectionId, Candidate>,
     choices: HashMap<DeviceId, (Boot, u64)>,
@@ -211,9 +212,15 @@ fn path_trace(
         "Peer path changed");
 }
 impl Core {
+    #[cfg(test)]
     pub fn new(boot: Boot) -> Self {
+        Self::with_policies(boot, super::LinkPolicies::default())
+    }
+
+    pub fn with_policies(boot: Boot, policies: super::LinkPolicies) -> Self {
         Self {
             boot,
+            policies,
             links: HashMap::new(),
             candidates: HashMap::new(),
             choices: HashMap::new(),
@@ -225,6 +232,12 @@ impl Core {
             effects: VecDeque::new(),
         }
     }
+    pub(super) fn accepts_direct_endpoint(&self, peer: DeviceId, remote: SocketAddr) -> bool {
+        self.policies
+            .single_line(peer)
+            .is_none_or(|pinned| remote == SocketAddr::V4(pinned))
+    }
+
     fn number(&mut self) -> u64 {
         self.counter += 1;
         self.counter
@@ -284,6 +297,10 @@ impl Core {
         if self.dials.contains_key(&peer) || self.dials.len() >= MAX_DIALS {
             return Err(DialRefused::Busy);
         }
+        let (addresses, mode) = match self.policies.single_line(peer) {
+            Some(endpoint) => (vec![endpoint.into()], DialMode::DirectOnly),
+            None => (addresses, mode),
+        };
         path_trace(peer, "establishing", None, "local", "dial");
         let direct = installing.is_none() && !addresses.is_empty();
         self.dials.insert(
@@ -912,6 +929,9 @@ impl Core {
         self.lose(id, LinkLost::ConnectionLost);
     }
     pub fn update_addresses(&mut self, peer: DeviceId, addresses: Vec<SocketAddr>, now: Instant) {
+        if self.policies.single_line(peer).is_some() {
+            return;
+        }
         // Discovery can learn a direct route while a relay search is still
         // pending. Add only unseen candidates to that attempt; do not discard
         // the hint until failure/backoff or restart its deadline.
@@ -1313,12 +1333,13 @@ impl Core {
             return;
         }
         let valid = if let Some(reservation) = wire.reservation {
-            self.nominations.get(&peer.device_id).is_some_and(|n| {
-                n.request.id == wire.request_id
-                    && n.reservation == reservation
-                    && now < n.request.deadline
-                    && self.connection_boot(connection) == Some(reservation.relay)
-            })
+            self.policies.single_line(peer.device_id).is_none()
+                && self.nominations.get(&peer.device_id).is_some_and(|n| {
+                    n.request.id == wire.request_id
+                        && n.reservation == reservation
+                        && now < n.request.deadline
+                        && self.connection_boot(connection) == Some(reservation.relay)
+                })
         } else {
             self.selected_connection(peer.device_id) == Some(connection)
                 && self.connection_boot(connection) == Some(peer)

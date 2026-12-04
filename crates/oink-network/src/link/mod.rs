@@ -25,6 +25,7 @@ pub mod events;
 mod handle;
 pub mod low;
 mod pipe;
+mod policy;
 mod probe_socket;
 mod queue;
 mod realtime_datagram;
@@ -41,6 +42,7 @@ mod wire;
 
 pub use events::{ConfigEvent, ConfigPort, LinkConnected, ModuleEvent, ModulePort};
 pub use low::{InboundLow, LowError, LowStream};
+pub use policy::LinkPolicies;
 pub use snapshot::{LinkEntry, LinkTable, SchedulerStatus, StreamCounters};
 pub use stream::{DatagramError, DatagramRecv, DatagramSend, InboundStream, RecvStream, SendStream, Wake};
 pub use types::*;
@@ -121,7 +123,14 @@ impl LinkLayer {
     /// Start the network thread and bind the endpoint. The [`ConfigPort`] is the config
     /// module's; there is exactly one.
     pub async fn start(config: LinkConfig) -> Result<(Self, ConfigPort), crate::NetError> {
-        Self::launch(config).await
+        Self::start_with_policies(config, LinkPolicies::default()).await
+    }
+
+    pub async fn start_with_policies(
+        config: LinkConfig,
+        policies: LinkPolicies,
+    ) -> Result<(Self, ConfigPort), crate::NetError> {
+        Self::launch(config, policies).await
     }
 
     /// Actual Low TCP listener. Its port is carried by the existing Low::Info.

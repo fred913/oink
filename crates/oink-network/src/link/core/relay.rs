@@ -469,7 +469,7 @@ impl Core {
                 return;
             };
             let source = request_id.source_boot;
-            if self.peer_link(source.device_id).is_some() {
+            if self.policies.single_line(source.device_id).is_some() || self.peer_link(source.device_id).is_some() {
                 self.send(
                     connection,
                     0,

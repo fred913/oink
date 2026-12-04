@@ -28,6 +28,22 @@ Oink 是 Oink Is Not only a KVM 的缩写，是一款在多台 Windows 和 Mac �
 
 <a href="https://ko-fi.com/hachiwii"><img alt="Ko-fi" src="https://ko-fi.com/img/githubbutton_sm.svg" height="36"></a>
 
+## 单线连接（开发版）
+
+在本机 Oink 数据目录放置 `link-policies.json`，重启共享后台后生效。Windows 默认为 `%LOCALAPPDATA%\Oink`，macOS 默认为 `~/Library/Application Support/Oink`。每条记录填写对端完整的 64 位十六进制设备 ID，以及从本机可达的对端 IPv4 和实际 QUIC 端口。示例中的值需要换成真实设备信息。
+
+```json
+[
+  {
+    "peer": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "mode": "single",
+    "endpoint": "192.168.1.42:47470"
+  }
+]
+```
+
+该设备只拨指定端点，并要求入站连接的来源地址和端口与配置一致。端点失联时，后台只重试该端点。其他设备仍按默认策略连接。系统路由决定本机使用的网卡。删除对应记录并重启共享后台可恢复默认策略。
+
 ## 贡献
 
 本项目不接受没有上下文的 PR，因为没有人能对代码进行 Review。欢迎通过 [Issues](https://github.com/oinkvm/oink/issues) 提交一切问题反馈和功能请求，在反馈问题时，最好能带上你的设备环境、诊断数据、复现流程和 AI 排查结论。在真实环境中使用和反馈是对该项目的最大贡献。

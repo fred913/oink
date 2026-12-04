@@ -111,7 +111,10 @@ impl Shared {
     }
 }
 impl LinkLayer {
-    pub(super) async fn launch(config: LinkConfig) -> Result<(Self, ConfigPort), crate::NetError> {
+    pub(super) async fn launch(
+        config: LinkConfig,
+        policies: LinkPolicies,
+    ) -> Result<(Self, ConfigPort), crate::NetError> {
         if !config.bind.is_ipv4() {
             return Err(crate::NetError::BadAddress(config.bind.to_string()));
         }
@@ -162,6 +165,7 @@ impl LinkLayer {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 match runtime {
                     Ok(runtime) => runtime.block_on(super::runtime::run(
+                        super::core::Core::with_policies(config.boot, policies),
                         config,
                         udp,
                         credentials,

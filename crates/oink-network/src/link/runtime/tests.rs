@@ -759,3 +759,48 @@ async fn occupied_ports_still_allow_probe_quic_and_low_with_announced_ports() {
         tokio::join!(a.stop(), b.stop());
     }
 }
+
+#[tokio::test]
+async fn single_line_dials_configured_endpoint_over_real_quic() {
+    let (b, mut b_events, _) = node().await;
+    let identity = Arc::new(Identity::generate());
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join("link-policies.json"),
+        serde_json::json!([{
+            "peer": b.id().to_hex(), "mode": "single", "endpoint": b.local_addr(),
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let policies = super::super::LinkPolicies::load(data.path(), identity.id()).unwrap();
+    let (a, mut a_events) = LinkLayer::start_with_policies(
+        LinkConfig {
+            profile: frames::profile(),
+            boot: Boot {
+                device_id: identity.id(),
+                nonce: rand::random(),
+            },
+            identity,
+            bind: (
+                std::net::Ipv4Addr::LOCALHOST,
+                crate::test_ports::reserve(std::net::Ipv4Addr::LOCALHOST.into()),
+            )
+                .into(),
+            tier: Tier::Elevated,
+        },
+        policies,
+    )
+    .await
+    .unwrap();
+    // With no discovered candidates, the baseline dial would search for a relay.
+    a.dial(b.id(), vec![], DialMode::All, DialOrigin::Initial).unwrap();
+    let (at_a, at_b) = timeout(Duration::from_secs(4), async {
+        tokio::join!(a_events.next(), b_events.next())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(at_a, Some(ConfigEvent::Connected(link)) if link.remote_address == Some(b.local_addr())));
+    assert!(matches!(at_b, Some(ConfigEvent::Connected(link)) if link.remote_address == Some(a.local_addr())));
+    tokio::join!(a.stop(), b.stop());
+}
