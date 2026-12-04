@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { OinkProvider, Toaster, toast } from 'oink-ui';
 import { agent } from '../api/store';
 import type { Overview } from '../api/types';
@@ -401,27 +401,33 @@ it.each([
 });
 
 it('disables Windows auto-unlock enablement with a Hello-only tooltip and polls every second', async () => {
-  setLanguage('zh-Hans');
-  let helloOnly = true;
-  vi.spyOn(backend, 'autoUnlockStatus').mockImplementation(async () => ({ enabled: false, failure: null, windows_hello_only: helloOnly }));
-  const interval = vi.spyOn(window, 'setInterval');
-  const clear = vi.spyOn(window, 'clearInterval');
-  const { container, unmount } = render(view('win'));
-  const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
-  await within(row).findByRole('button', { name: '启用' });
-  await waitFor(() => expect((within(row).getByRole('button', { name: '启用' }) as HTMLButtonElement).disabled).toBe(true));
-  const enable = within(row).getByRole('button', { name: '启用' });
-  expect(interval).toHaveBeenCalledWith(expect.any(Function), 1000);
-  fireEvent.pointerEnter(enable.parentElement!);
-  expect((await within(document.body).findByRole('tooltip')).textContent).toContain('请先在系统设置中关闭“仅允许 Windows Hello 登录”');
+  vi.useFakeTimers();
+  try {
+    setLanguage('zh-Hans');
+    let helloOnly = true;
+    vi.spyOn(backend, 'autoUnlockStatus').mockImplementation(async () => ({ enabled: false, failure: null, windows_hello_only: helloOnly }));
+    const interval = vi.spyOn(window, 'setInterval');
+    const clear = vi.spyOn(window, 'clearInterval');
+    const { container, unmount } = render(view('win'));
+    const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
+    await act(async () => {});
+    const enable = within(row).getByRole('button', { name: '启用' }) as HTMLButtonElement;
+    expect(enable.disabled).toBe(true);
+    expect(interval).toHaveBeenCalledWith(expect.any(Function), 1000);
+    fireEvent.pointerEnter(enable.parentElement!, { pointerType: 'mouse' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(within(document.body).getByRole('tooltip').textContent).toContain('请先在系统设置中关闭“仅允许 Windows Hello 登录”');
 
-  helloOnly = false;
-  const refresh = interval.mock.calls.at(-1)?.[0] as (() => void) | undefined;
-  expect(refresh).toBeDefined();
-  refresh!();
-  await waitFor(() => expect((within(row).getByRole('button', { name: '启用' }) as HTMLButtonElement).disabled).toBe(false));
-  unmount();
-  expect(clear).toHaveBeenCalled();
+    helloOnly = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect((within(row).getByRole('button', { name: '启用' }) as HTMLButtonElement).disabled).toBe(false);
+    unmount();
+    expect(clear).toHaveBeenCalled();
+  } finally {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
 });
 
 it('shows the Hello-only warning while enabled and restores the saved failure after it is turned off', async () => {
