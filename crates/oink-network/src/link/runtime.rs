@@ -154,6 +154,7 @@ fn transport(
     };
     build().map_err(|e| crate::NetError::Endpoint(e.to_string()))
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     core: Core,
     config: LinkConfig,
