@@ -431,19 +431,25 @@ it('disables Windows auto-unlock enablement with a Hello-only tooltip and polls 
 });
 
 it('shows the Hello-only warning while enabled and restores the saved failure after it is turned off', async () => {
-  setLanguage('zh-Hans');
-  let status: AutoUnlockStatus = { enabled: true, failure: 'password_incorrect', windows_hello_only: true };
-  vi.spyOn(backend, 'autoUnlockStatus').mockImplementation(async () => status);
-  const interval = vi.spyOn(window, 'setInterval');
-  const { container } = render(view('win'));
-  const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
-  await waitFor(() => expect(row.querySelector('.ok-row__desc')?.textContent).toBe('自动解锁不可用：请在系统设置中关闭“仅允许 Windows Hello 登录”'));
-  expect(row.querySelector('.setp__unlock-failed')).not.toBeNull();
+  vi.useFakeTimers();
+  try {
+    setLanguage('zh-Hans');
+    let status: AutoUnlockStatus = { enabled: true, failure: 'password_incorrect', windows_hello_only: true };
+    const poll = vi.spyOn(backend, 'autoUnlockStatus').mockImplementation(async () => status);
+    const { container } = render(view('win'));
+    const row = container.querySelector<HTMLElement>('[data-item="autoUnlock"]')!;
+    await act(async () => {});
+    expect(row.querySelector('.ok-row__desc')?.textContent).toBe('自动解锁不可用：请在系统设置中关闭“仅允许 Windows Hello 登录”');
+    expect(row.querySelector('.setp__unlock-failed')).not.toBeNull();
 
-  status = { ...status, windows_hello_only: false };
-  const refresh = interval.mock.calls.at(-1)?.[0] as (() => void) | undefined;
-  refresh!();
-  await waitFor(() => expect(row.querySelector('.ok-row__desc')?.textContent).toBe('上次解锁失败：密码错误，请修改密码'));
+    status = { ...status, windows_hello_only: false };
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(poll).toHaveBeenCalledTimes(2);
+    expect(row.querySelector('.ok-row__desc')?.textContent).toBe('上次解锁失败：密码错误，请修改密码');
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
 });
 
 
