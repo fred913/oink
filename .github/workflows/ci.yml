@@ -95,7 +95,8 @@ jobs:
         run: |
           npm ci
           npm run -w apps/oink typecheck
-          npm run -w apps/oink test
+          # Respect the same runner test budget for Vitest workers.
+          npm run -w apps/oink test -- --maxWorkers="$RUST_TEST_THREADS"
           npm run -w apps/oink build
           if ! cargo about --version 2>/dev/null | grep -q '0.9.2$'; then cargo install cargo-about --version 0.9.2 --locked --features cli; fi
           npm run licenses:check -- --release-sources
