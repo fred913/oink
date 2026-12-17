@@ -25,6 +25,8 @@ pub(super) enum Command {
     Audio(LinkId, Vec<oink_protocol::v1::dto::AudioSupport>),
     Violation(LinkId, oink_protocol::v1::admission::Violation),
     Addresses(DeviceId, Vec<SocketAddr>),
+    ApplyPolicy(DeviceId, LinkPolicy, std::sync::mpsc::SyncSender<()>),
+    SwitchLine(DeviceId, SocketAddr, std::sync::mpsc::SyncSender<bool>),
     Register(Vec<StreamKind>, mpsc::UnboundedSender<ModuleEvent>),
     Open {
         id: StreamId,
@@ -70,6 +72,8 @@ pub(super) struct Shared {
     #[cfg(any(test, feature = "test-support"))]
     pub cutover_finished: Notify,
     pub links: ArcSwap<LinkTable>,
+    pub policies: ArcSwap<LinkPolicies>,
+    pub lines: ArcSwap<LineStates>,
     pub scheduler: ArcSwap<SchedulerStatus>,
     pub counters: ArcSwap<Vec<StreamCounters>>,
     pub activity: Arc<crate::activity::Activity>,
@@ -152,6 +156,8 @@ impl LinkLayer {
             #[cfg(any(test, feature = "test-support"))]
             cutover_finished: Notify::new(),
             links: ArcSwap::from_pointee(LinkTable::default()),
+            policies: ArcSwap::from_pointee(policies.clone()),
+            lines: ArcSwap::from_pointee(LineStates::default()),
             scheduler: ArcSwap::from_pointee(SchedulerStatus::default()),
             counters: ArcSwap::from_pointee(Vec::new()),
             activity: Arc::new(crate::activity::Activity::default()),
@@ -315,6 +321,8 @@ mod config_order_tests {
             #[cfg(any(test, feature = "test-support"))]
             cutover_finished: Notify::new(),
             links: ArcSwap::from_pointee(LinkTable::default()),
+            policies: ArcSwap::from_pointee(LinkPolicies::default()),
+            lines: ArcSwap::from_pointee(LineStates::default()),
             scheduler: ArcSwap::from_pointee(SchedulerStatus::default()),
             counters: ArcSwap::from_pointee(Vec::new()),
             activity: Arc::default(),

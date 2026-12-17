@@ -1,5 +1,6 @@
 //! The single network thread. Quinn drivers run on this same current-thread runtime;
 //! stream work is polled here, in the three measured time-budget classes.
+mod failover;
 mod low;
 #[cfg(any(target_os = "macos", test))]
 mod udp;
@@ -11,6 +12,7 @@ use super::{
     wire::{self, Delivery, Reader, Source, Writer},
     *,
 };
+use crate::negotiation::Previous;
 use oink_foundation::{realtime, session::ConnectionId};
 use oink_protocol::frame::{self, StreamHeader};
 use oink_protocol::v1::{
@@ -75,6 +77,9 @@ struct Dialing {
     identity_mismatch: bool,
     addresses: VecDeque<SocketAddr>,
     attempts: Vec<Handshake>,
+    /// Keep unused failover addresses until the authenticated candidate
+    /// actually installs a path. The remote policy can still refuse it.
+    waiting: Option<usize>,
 }
 struct ControlQueues {
     tx: Arc<queue::Queue>,
@@ -108,6 +113,7 @@ struct Network {
     inbound: Vec<Handshake>,
     dials: Vec<Dialing>,
     address_probes: Vec<AddressProbe>,
+    routes: HashMap<DeviceId, failover::Routes>,
     next_uid: usize,
     // Rotate pointers, not whole stream states, on every idle sweep.
     writers: VecDeque<Box<Writer>>,
@@ -238,6 +244,7 @@ pub(super) async fn run(
         inbound: vec![],
         dials: vec![],
         address_probes: Vec::new(),
+        routes: HashMap::new(),
         next_uid: 0,
         writers: VecDeque::new(),
         readers: VecDeque::new(),
@@ -365,6 +372,11 @@ impl Network {
         }
         for h in &self.inbound {
             include(h.deadline);
+        }
+        for routes in self.routes.values() {
+            if let Some(at) = routes.deadline(&self.core) {
+                include(at);
+            }
         }
         for probe in &self.address_probes {
             include(probe.handshake.deadline);
@@ -680,6 +692,7 @@ impl Network {
                     let _ = self.events.send(ConfigEvent::Connected(Box::new(event)));
                 }
                 Effect::Ready(id) => {
+                    self.watch_routes(id);
                     if let Some(link) = self.core.links.get(&id) {
                         let peer = link.peer.device_id;
                         self.publish();
@@ -693,6 +706,9 @@ impl Network {
                     path,
                     reason,
                 } => {
+                    if let Some(routes) = self.routes.get_mut(&peer) {
+                        routes.lost(link, reason);
+                    }
                     self.close_link_streams(link);
                     self.dials.retain(|dial| dial.peer != peer);
                     self.shared.release_dial(peer);
@@ -711,6 +727,10 @@ impl Network {
                     origin,
                 } => {
                     self.shared.track_dial(peer);
+                    let mut addresses = addresses;
+                    if let Some(routes) = self.routes.get_mut(&peer) {
+                        routes.order(&mut addresses);
+                    }
                     let mut unique = VecDeque::new();
                     for address in addresses {
                         if !unique.contains(&address) {
@@ -729,6 +749,7 @@ impl Network {
                             origin,
                             addresses: unique,
                             attempts: Vec::new(),
+                            waiting: None,
                         });
                     }
                 }
@@ -753,6 +774,7 @@ impl Network {
                     }
                 }
                 Effect::PathChanged { link, old } => {
+                    self.watch_routes(link);
                     self.ensure_n1(self.core.links[&link].hop.connection_id);
                     if let Some(uid) = self.physical_for(link) {
                         let route = self.core.links[&link].hop.route_tag;
@@ -855,7 +877,11 @@ impl Network {
                 self.core.connection_lost(id, Instant::now());
             }
             if physical.outbound {
-                self.core.dial_done(physical.peer, Instant::now());
+                if let Some(dial) = self.dials.iter_mut().find(|d| d.waiting == Some(uid)) {
+                    dial.waiting = None;
+                } else {
+                    self.core.dial_done(physical.peer, Instant::now());
+                }
             }
         }
         self.pipes.retain(|p| p.source != uid && p.target != uid);
@@ -941,6 +967,13 @@ impl Network {
                     }),
                     state: l.state,
                     path: l.path(),
+                    direction: if l.path() == LinkPath::Direct {
+                        l.direction
+                    } else if l.wire.request_id.source_boot == self.core.boot {
+                        Direction::Outbound
+                    } else {
+                        Direction::Inbound
+                    },
                     remote_address: (l.path() == LinkPath::Direct)
                         .then(|| {
                             self.connections
@@ -962,6 +995,11 @@ impl Network {
             })
             .collect();
         self.shared.links.store(Arc::new(LinkTable { links }));
+        if !self.routes.is_empty() || !self.shared.lines.load().is_empty() {
+            self.shared.lines.store(Arc::new(
+                self.routes.iter().flat_map(|(&peer, r)| r.states(peer)).collect(),
+            ));
+        }
         self.shared.scheduler.store(Arc::new(self.schedule.clone()));
         let mut counters = vec![];
         for w in &self.writers {
@@ -981,6 +1019,14 @@ impl Network {
             return false;
         };
         match command {
+            Command::ApplyPolicy(peer, policy, applied) => {
+                self.apply_policy(peer, policy);
+                let _ = applied.send(());
+            }
+            Command::SwitchLine(peer, address, reply) => {
+                let accepted = self.routes.get_mut(&peer).is_some_and(|r| r.request(address));
+                let _ = reply.send(accepted);
+            }
             Command::ConfigFence(applied) => {
                 let _ = applied.send(());
             }
@@ -1666,6 +1712,8 @@ impl Network {
                 self.remove_physical(uid);
                 return;
             };
+            let replaces = physical.bootstrap.replaces;
+            let outbound = physical.outbound;
             let selected = physical
                 .bootstrap
                 .complete()
@@ -1682,6 +1730,26 @@ impl Network {
                 {
                     self.remove_physical(uid);
                     return;
+                }
+                // A black hole can leave the remote side on its old heartbeat
+                // timeout. Only a fully negotiated replacement from that exact
+                // device boot may retire the named, still-current direct path.
+                let peer = selected.peer_boot.device_id;
+                if !outbound && let Some(link) = self.core.peer_link(peer) {
+                    let old = &self.core.links[&link];
+                    if old.peer == selected.peer_boot && old.state == LinkState::Ready {
+                        if old.path() == LinkPath::Direct && replaces == Some(Previous::Direct(old.hop.connection_id)) {
+                            self.core.lose(link, LinkLost::ConnectionLost);
+                        } else if matches!(old.path(), LinkPath::Relayed { .. })
+                            && self.core.policies.get(peer) != &LinkPolicy::Default
+                            && replaces != Some(Previous::Relay(old.wire.path_id))
+                        {
+                            // A default peer's periodic reverse dial must not
+                            // bypass manual failback or our stability timer.
+                            self.remove_physical(uid);
+                            return;
+                        }
+                    }
                 }
                 self.physical.get_mut(&uid).expect("candidate").id = Some(selected.connection);
                 self.connections.insert(selected.connection, uid);
@@ -1966,6 +2034,7 @@ impl Network {
             .iter()
             .filter(|(_, p)| {
                 p.connection.close_reason().is_some()
+                    || !self.core.accepts_direct_endpoint(p.peer, p.connection.remote_address())
                     || now >= p.deadline && p.id.is_none_or(|id| !self.core.selected_connection_id(id))
             })
             .map(|(uid, _)| *uid)
@@ -2095,9 +2164,15 @@ impl Network {
             }
         }
         let mut index = 0;
-        let mut active: usize = self.dials.iter().map(|d| d.attempts.len()).sum();
+        let mut active: usize = self.dials.iter().map(|d| d.attempts.len()).sum::<usize>()
+            + self.routes.values().map(|r| r.pending()).sum::<usize>();
         while index < self.dials.len() {
+            if self.dials[index].waiting.is_some() {
+                index += 1;
+                continue;
+            }
             let mut dial = self.dials.remove(index);
+            let sequential = matches!(self.core.policies.get(dial.peer), LinkPolicy::Failover { .. });
             let mut winner = false;
             let mut candidate = 0;
             while candidate < dial.attempts.len() {
@@ -2142,14 +2217,7 @@ impl Network {
                     candidate += 1;
                 }
             }
-            if winner {
-                // TLS validated the expected device identity. Cancel this peer's
-                // other candidates immediately; the existing smaller-ID arbiter
-                // still selects/installs across any simultaneous reverse dial.
-                active -= dial.attempts.len();
-                continue;
-            }
-            if dial.attempts.is_empty() {
+            if !winner && dial.attempts.is_empty() {
                 if dial.addresses.is_empty() {
                     if dial.identity_mismatch {
                         self.core.dial_identity_mismatch(dial.peer, now);
@@ -2162,7 +2230,7 @@ impl Network {
                 // Simple bounded rounds: fill currently free global slots in
                 // candidate order, wait for this round, then try the remainder.
                 // No budget is consumed while waiting for a slot.
-                while active < MAX_DIALS {
+                while active < MAX_DIALS && (!sequential || dial.attempts.is_empty()) {
                     let Some(address) = dial.addresses.pop_front() else {
                         break;
                     };
@@ -2176,6 +2244,14 @@ impl Network {
                         diagnostics::hex(&id.random),
                         dial.origin,
                     );
+                    if let Some(warm) = self.routes.get_mut(&dial.peer).and_then(|r| r.take(address, now)) {
+                        trace.end("completed", "authenticated", "");
+                        if self.established(warm, Some(dial.peer), Some(id), None) {
+                            winner = true;
+                            progress = true;
+                            break;
+                        }
+                    }
                     match self.endpoint.connect(address, crate::tls::SERVER_NAME) {
                         Ok(connecting) => {
                             dial.attempts.push(Handshake {
@@ -2183,7 +2259,7 @@ impl Network {
                                 future: Box::pin(connecting),
                                 peer: Some(dial.peer),
                                 id: Some(id),
-                                deadline: now + DIAL_BUDGET,
+                                deadline: now + if sequential { failover::LINE_BUDGET } else { DIAL_BUDGET },
                             });
                             active += 1;
                         }
@@ -2192,10 +2268,19 @@ impl Network {
                     progress = true;
                 }
             }
+            if winner {
+                // Other modes race all candidates as before. An ordered
+                // attempt has no siblings and resumes if bootstrap fails.
+                active -= dial.attempts.len();
+                if !sequential || dial.addresses.is_empty() {
+                    continue;
+                }
+                dial.waiting = Some(self.next_uid);
+            }
             self.dials.insert(index, dial);
             index += 1;
         }
-        progress
+        progress | self.poll_routes(now, cx, active)
     }
     fn established(
         &mut self,
@@ -2213,7 +2298,7 @@ impl Network {
         };
         let remote = connection.remote_address();
         if !self.core.accepts_direct_endpoint(peer, remote) {
-            tracing::debug!(%peer, %remote, "connection rejected by single-line policy");
+            tracing::debug!(%peer, %remote, "connection rejected by link policy");
             connection.close(0u32.into(), b"endpoint rejected by link policy");
             return false;
         }
@@ -2222,9 +2307,14 @@ impl Network {
             connection.close(0u32.into(), b"test direct path unavailable");
             return false;
         }
-        let Ok((bootstrap, offer)) =
-            crate::negotiation::Bootstrap::new(self.core.boot, peer, id, self.profile.clone(), Instant::now())
-        else {
+        let Ok((bootstrap, offer)) = crate::negotiation::Bootstrap::start(
+            self.core.boot,
+            peer,
+            id,
+            self.profile.clone(),
+            Instant::now(),
+            self.routes.get(&peer).and_then(|r| r.previous),
+        ) else {
             connection.close(4u32.into(), b"invalid local offer");
             return false;
         };

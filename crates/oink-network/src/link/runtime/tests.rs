@@ -1,3 +1,4 @@
+mod failover;
 use super::*;
 use crate::negotiation as oink_network_profile;
 use crate::{LowOptions, identity::Identity};

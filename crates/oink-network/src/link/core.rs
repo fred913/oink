@@ -147,7 +147,7 @@ struct Dial {
 #[derive(Debug)]
 pub(super) struct Core {
     pub boot: Boot,
-    policies: super::LinkPolicies,
+    pub(super) policies: super::LinkPolicies,
     pub links: HashMap<LinkId, Link>,
     candidates: HashMap<ConnectionId, Candidate>,
     choices: HashMap<DeviceId, (Boot, u64)>,
@@ -232,10 +232,28 @@ impl Core {
             effects: VecDeque::new(),
         }
     }
+    /// Retire work that predates an edit. An unchanged, permitted ready path
+    /// remains online while new probes start.
+    pub(super) fn replace_policy(&mut self, peer: DeviceId, policies: LinkPolicies, keep: bool) {
+        self.cancel_request(peer);
+        self.policies = policies;
+        self.nominations.remove(&peer);
+        self.pending_relay
+            .retain(|p| p.request.id.source_boot.device_id != peer);
+        if !keep && let Some(id) = self.peer_link(peer) {
+            self.lose(id, LinkLost::ConnectionLost);
+        }
+        if self.dials.remove(&peer).is_some() {
+            self.effects.push_back(if self.peer_link(peer).is_some() {
+                Effect::DialFinished(peer)
+            } else {
+                Effect::DialFailed(peer, DialFailure::Refused)
+            });
+        }
+    }
+
     pub(super) fn accepts_direct_endpoint(&self, peer: DeviceId, remote: SocketAddr) -> bool {
-        self.policies
-            .single_line(peer)
-            .is_none_or(|pinned| remote == SocketAddr::V4(pinned))
+        self.policies.get(peer).accepts(remote)
     }
 
     fn number(&mut self) -> u64 {
@@ -297,9 +315,17 @@ impl Core {
         if self.dials.contains_key(&peer) || self.dials.len() >= MAX_DIALS {
             return Err(DialRefused::Busy);
         }
-        let (addresses, mode) = match self.policies.single_line(peer) {
-            Some(endpoint) => (vec![endpoint.into()], DialMode::DirectOnly),
-            None => (addresses, mode),
+        let policy = self.policies.get(peer);
+        let (addresses, mode) = match policy {
+            LinkPolicy::Default => (addresses, mode),
+            _ => (
+                policy.endpoints().iter().copied().map(SocketAddr::V4).collect(),
+                if policy.relay().is_some() && mode != DialMode::DirectOnly {
+                    DialMode::PreferDirect
+                } else {
+                    DialMode::DirectOnly
+                },
+            ),
         };
         path_trace(peer, "establishing", None, "local", "dial");
         let direct = installing.is_none() && !addresses.is_empty();
@@ -929,7 +955,7 @@ impl Core {
         self.lose(id, LinkLost::ConnectionLost);
     }
     pub fn update_addresses(&mut self, peer: DeviceId, addresses: Vec<SocketAddr>, now: Instant) {
-        if self.policies.single_line(peer).is_some() {
+        if self.policies.get(peer) != &LinkPolicy::Default {
             return;
         }
         // Discovery can learn a direct route while a relay search is still
@@ -974,6 +1000,7 @@ impl Core {
                     && l.cutover.is_none()
                     && now >= l.next_direct
                     && !self.dials.contains_key(&l.peer.device_id)
+                    && self.policies.get(l.peer.device_id) == &LinkPolicy::Default
                     && !l.addresses.is_empty()
             })
             .map(|l| (l.peer.device_id, l.addresses.clone()))
@@ -1333,7 +1360,9 @@ impl Core {
             return;
         }
         let valid = if let Some(reservation) = wire.reservation {
-            self.policies.single_line(peer.device_id).is_none()
+            self.policies
+                .get(peer.device_id)
+                .accepts_relay(reservation.relay.device_id)
                 && self.nominations.get(&peer.device_id).is_some_and(|n| {
                     n.request.id == wire.request_id
                         && n.reservation == reservation
@@ -1524,6 +1553,11 @@ impl Core {
         );
         let old = link.hop;
         link.hop = m.next_hop;
+        link.direction = if link.hop.connection_id.initiator_boot == self.boot {
+            Direction::Outbound
+        } else {
+            Direction::Inbound
+        };
         link.wire.route_revision = m.wire.migration_id.to_revision;
         link.wire.next_hop_binding = m.next_hop;
         link.wire.reservation = None;
@@ -1572,12 +1606,13 @@ impl Core {
                 include(c.deadline);
             }
             if l.installed {
-                include(l.heartbeat.progress + HEARTBEAT_TIMEOUT);
+                include(l.heartbeat.progress + self.policies.get(l.peer.device_id).heartbeat().1);
                 include(l.heartbeat.next);
             }
             if l.installed
                 && l.wire.reservation.is_some()
                 && l.cutover.is_none()
+                && self.policies.get(l.peer.device_id) == &LinkPolicy::Default
                 && !l.addresses.is_empty()
                 && !self.dials.contains_key(&l.peer.device_id)
                 && self.dials.len() < MAX_DIALS
@@ -1622,11 +1657,12 @@ impl Core {
         }
         let mut lost = Vec::new();
         for (&id, link) in &mut self.links {
+            let (interval, timeout) = self.policies.get(link.peer.device_id).heartbeat();
             let reason = if !link.installed && now >= link.installation_deadline {
                 Some(LinkLost::ConnectionLost)
             } else if link.cutover.as_ref().is_some_and(|m| now >= m.deadline) {
                 Some(LinkLost::CutoverTimeout)
-            } else if link.installed && now.saturating_duration_since(link.heartbeat.progress) >= HEARTBEAT_TIMEOUT {
+            } else if link.installed && now.saturating_duration_since(link.heartbeat.progress) >= timeout {
                 Some(LinkLost::HeartbeatTimeout)
             } else {
                 None
@@ -1639,7 +1675,7 @@ impl Core {
                 link.heartbeat.nonce += 1;
                 let nonce = link.heartbeat.nonce;
                 link.heartbeat.pending.push_back((nonce, now));
-                link.heartbeat.next = now + HEARTBEAT_INTERVAL;
+                link.heartbeat.next = now + interval;
                 let pulse = Pulse {
                     path_id: link.wire.path_id,
                     route_revision: link.wire.route_revision,

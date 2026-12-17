@@ -7,7 +7,9 @@
 //! normalized reference units, while timestamps use Unix milliseconds.
 //! Device-card TypeScript contracts live beside their Rust types in `device_cards`.
 
+mod links;
 mod notifications;
+pub use links::*;
 pub mod pairing;
 mod preference_patch;
 mod preferences;
@@ -1900,6 +1902,9 @@ pub trait AgentApi: Send + Sync {
         paused: bool,
     ) -> ApiResult<crate::device_cards::DeviceControlReply>;
     fn pause_all(&self, request_id: String) -> ApiResult<crate::device_cards::PauseAllAccepted>;
+    fn link_topology(&self) -> ApiResult<LinkTopology>;
+    fn set_link_policy(&self, device: DeviceKey, policy: LinkPolicy) -> ApiResult<()>;
+    fn switch_link_line(&self, device: DeviceKey, endpoint: std::net::SocketAddrV4) -> ApiResult<()>;
     fn member_addresses(&self, device: DeviceKey) -> ApiResult<Vec<String>>;
     fn set_member_address(&self, device: DeviceKey, address: String) -> ApiResult<()>;
     /// Move one member in the group-wide device list order.
@@ -2231,6 +2236,15 @@ pub enum Request {
     PauseAll {
         request_id: String,
     },
+    LinkTopology,
+    SetLinkPolicy {
+        device: DeviceKey,
+        policy: LinkPolicy,
+    },
+    SwitchLinkLine {
+        device: DeviceKey,
+        endpoint: std::net::SocketAddrV4,
+    },
     MemberAddresses {
         device: DeviceKey,
     },
@@ -2503,6 +2517,7 @@ pub enum Reply {
     DeviceCards(crate::device_cards::DeviceCardsView),
     InvokeDeviceCardAction(crate::device_cards::DeviceControlReply),
     PauseAll(crate::device_cards::PauseAllAccepted),
+    LinkTopology(LinkTopology),
     MemberAddresses(Vec<String>),
     Nearby(pairing::NearbySnapshot),
     RefreshNearby(pairing::PairReply<pairing::Accepted>),
@@ -2635,6 +2650,9 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
             .set_device_paused(request_id, token, paused)
             .map(Reply::InvokeDeviceCardAction),
         R::PauseAll { request_id } => api.pause_all(request_id).map(Reply::PauseAll),
+        R::LinkTopology => api.link_topology().map(Reply::LinkTopology),
+        R::SetLinkPolicy { device, policy } => unit(api.set_link_policy(device, policy)),
+        R::SwitchLinkLine { device, endpoint } => unit(api.switch_link_line(device, endpoint)),
         R::MemberAddresses { device } => api.member_addresses(device).map(Reply::MemberAddresses),
         R::SetMemberAddress { device, address } => unit(api.set_member_address(device, address)),
         R::MoveDeviceOrder { device, placement } => unit(api.move_device_order(device, placement)),

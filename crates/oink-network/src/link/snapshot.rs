@@ -1,5 +1,5 @@
 //! Read-only snapshots produced by the network thread, readable from any thread. Each is replaced whole; a reader takes no lock.
-use super::types::{LinkId, LinkPath, LinkState, StreamId};
+use super::types::{Direction, LinkId, LinkPath, LinkState, StreamId};
 use oink_foundation::{DeviceId, realtime::Applied, session::Boot};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ pub struct LinkEntry {
     pub peer_audio: Option<Vec<oink_protocol::v1::dto::AudioSupport>>,
     pub state: LinkState,
     pub path: LinkPath,
+    pub direction: Direction,
     /// Actual direct QUIC peer address; relayed links have no end-to-end socket address.
     pub remote_address: Option<std::net::SocketAddr>,
     /// End-to-end, from the heartbeat.
@@ -53,6 +54,20 @@ impl LinkTable {
         self.links.iter().filter(|l| l.state == LinkState::Ready).count()
     }
 }
+
+/// Only configured, non-primary endpoints have a health observation.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LineState {
+    Probing,
+    Standby,
+    Recovered,
+    Unreachable,
+    IdentityMismatch,
+    Switching,
+}
+
+pub type LineStates = std::collections::HashMap<(DeviceId, std::net::SocketAddr), LineState>;
 
 /// Detection only; nothing reacts to these numbers.
 #[derive(Clone, Debug, Default, PartialEq)]

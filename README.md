@@ -28,6 +28,21 @@ If this project helps you, consider sponsoring some of my AI subscription costs.
 
 <a href="https://ko-fi.com/hachiwii"><img alt="Ko-fi" src="https://ko-fi.com/img/githubbutton_sm.svg" height="36"></a>
 
+## Network links (custom build)
+
+Open **Network links** at the bottom left of the main window. Select a device to see incoming and outgoing connections. Click an edge or list entry to inspect a pair. Arrows identify the initiator of a bidirectional connection. Dashed lines indicate relays. Links between other members are read-only and appear when the two members agree on the path. Older peers may omit the direction.
+
+Select a pair that includes this computer and click **Apply** after editing. Rules take effect locally, even for offline members. **Default** restores normal discovery and relay selection.
+
+- **Single** pins the peer's IPv4 address and QUIC port for both outgoing and incoming connections. Only that endpoint is retried. Automatic probes of other addresses and relays are disabled.
+- **Failover** tries up to eight direct endpoints of the same peer in priority order. Optionally choose a third member as a relay after all direct paths fail. Use at least two direct addresses or one direct address and a relay. A relay needs direct links to both endpoints.
+- **Hot standby** preconnects and periodically refreshes authenticated spare QUIC connections when multiple direct addresses are available. Only the active path carries application traffic. Switching may briefly interrupt a session.
+- **Recovery** checks higher-priority addresses every 1–300 seconds while on a backup. Automatic return rechecks after a stability delay of 0–3600 seconds. Zero switches at the first successful check. With automatic return disabled, click **Switch** on a restored address. Healthy hot spares also refresh independently.
+
+For three computers, establish all three direct links and configure both peers on each computer. On A, use C as the fallback relay to B and B as the fallback to C. Repeat on B and C with the roles rotated. With independent direct links, any one computer can go offline while the others stay connected. If a direct path has already failed, losing the relay too will interrupt that pair. Input devices attached to a powered-off computer are unavailable.
+
+The local `link-policies.json` file remains compatible with previous single-endpoint rules. The default data directory is `%LOCALAPPDATA%\Oink` on Windows and `~/Library/Application Support/Oink` on macOS. The OS routing table selects the outgoing interface.
+
 ## Contributing
 
 This project does not accept pull requests without context, because there is no one to review the code. Please use [Issues](https://github.com/oinkvm/oink/issues) for all bug reports and feature requests. When you report a problem, please include your device environment, diagnostic data, steps to reproduce and your AI-assisted investigation's conclusions. Using Oink in real environments and sending feedback is the biggest contribution to this project.

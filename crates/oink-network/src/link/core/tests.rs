@@ -1481,6 +1481,41 @@ fn every_dial_that_reaches_ready_is_a_setup_sample() {
 }
 
 #[test]
+fn named_relay_waits_for_direct_exhaustion_and_excludes_other_neighbors() {
+    let mut r = Rig::new(4);
+    let (local, relay, peer) = (r.peer(0), r.peer(1), r.peer(2));
+    let rule = LinkPolicy::Failover {
+        endpoints: vec!["127.0.0.1:47470".parse().unwrap()],
+        hot_standby: false,
+        probe_seconds: 3,
+        failback_seconds: None,
+        relay: Some(relay),
+    };
+    r.nodes[0].policies = r.nodes[0].policies.updated(local, peer, rule).unwrap();
+    // A second possible relay is ready first.
+    for (a, b) in [(0, 3), (3, 2), (0, 1), (1, 2)] {
+        r.connect(a, b);
+        r.pump();
+        r.ready(a, b);
+    }
+    r.nodes[0]
+        .dial(peer, vec![], DialMode::All, DialOrigin::Initial, r.now)
+        .unwrap();
+    r.nodes[2]
+        .dial(local, vec![], DialMode::All, DialOrigin::Initial, r.now)
+        .unwrap();
+    r.pump();
+    assert!(
+        r.nodes[0].peer_link(peer).is_none(),
+        "incoming relay must not preempt a direct attempt"
+    );
+    r.nodes[0].dial_done(peer, r.now);
+    r.pump();
+    let link = r.link(0, 2);
+    assert_eq!(r.nodes[0].links[&link].path(), LinkPath::Relayed { via: relay });
+    assert!(r.nodes[3].transit_paths().is_empty());
+}
+#[test]
 fn single_line_ignores_discovered_addresses_and_relay_even_after_reconnect() {
     let mut r = Rig::new(3);
     let peer = r.peer(2);

@@ -7,6 +7,7 @@ import { agent, reportBackendFailure, start, useAgent } from './api/store';
 import { inTauri } from './api/transport';
 import { presentControls, resourceAction } from './devices/project';
 import { useGrant } from './settings/useGrant';
+import { NetworkPage, discardChanges } from './links/NetworkPage';
 import { DeviceList } from './devices/DeviceList';
 import { PauseGlyph } from './devices/icons';
 import { SideContextMenu, type SideContextMenuProps } from './devices/DeviceMenu';
@@ -124,6 +125,14 @@ export function App() {
     const [maximized,setMaximized] = useState(false);
     const [windowActive,setWindowActive] = useState(true);
     const [navMode, setNavModeState] = useState<'devices' | 'add' | 'settings'>('devices');
+    const [linksOpen, setLinksOpen] = useState(false);
+    const [linksDirty, setLinksDirty] = useState(false);
+    const [applyingLink, setApplyingLink] = useState(false);
+    const closeLinks = async () => {
+        if (applyingLink || (linksDirty && !await discardChanges())) return;
+        setLinksDirty(false);
+        setLinksOpen(false);
+    };
     const [navSwitched,setNavSwitched] = useState(false);
     const [settingsMounted,setSettingsMounted] = useState(false);
     const [screenOnly,setScreenOnly] = useState(false);
@@ -144,6 +153,7 @@ export function App() {
         if (view === 'main' && state.overview && onboard === null) setOnboard(state.overview.onboarding_done ? 'off' : 'on');
     }, [view, state.overview, onboard]);
     useEffect(() => () => window.clearTimeout(onboardTimer.current), []);
+    const showLinks = linksOpen && !remotePaused && !onboarding;
     const finishOnboarding = async () => {
         if (onboardingBusy.current) return;
         onboardingBusy.current = true;
@@ -560,7 +570,7 @@ export function App() {
     };
     useEffect(() => {
         const key = (event: KeyboardEvent) => {
-            if (onboarding || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
+            if (linksOpen || onboarding || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
             if (event.key.toLowerCase() === 'z') { event.preventDefault(); void travel(event.shiftKey ? 'redo' : 'undo'); }
             else if (event.ctrlKey && event.key.toLowerCase() === 'y') { event.preventDefault(); void travel('redo'); }
         };
@@ -696,10 +706,12 @@ export function App() {
         : view === 'quit' ? <QuitDialog open container={null} onCancel={() => { void shell.close(); }} onQuit={() => { void shell.quit().catch(fail); }}/>
                 : view === 'panel' ? <div className="native-panel" ref={setWinEl}><SideContextMenu {...menu} standalone>{null}</SideContextMenu></div>
                     : <SideContextMenu {...menu}>
-      <DesktopWindow ref={mergeRefs(setWinEl)} platform={platform} covered={packageDrag || onboarding && onboard !== 'leaving'} coverBar={packageDrag ? <span className="package-drop-title">Oink</span> : onboarding && <OnboardingLanguage value={prefs.prefs.language} leaving={onboard === 'leaving'} onChange={v => prefs.set('language', v)}/>}
-        cover={packageDrag ? <PackageDropArea platform={platform}/> : onboarding && <Onboarding key={onboardKey} platform={platform} pairing={pairing} perms={permissions} onGrant={grant} onOpenSettings={openPermissionSettings} preferences={prefs} container={winEl} leaving={onboard === 'leaving'} version={state.boot?.version ?? version} connected={devices.some(d => d.group === 'online')} onSkip={finishOnboarding} onFinish={finishOnboarding}/>}
+      <DesktopWindow ref={mergeRefs(setWinEl)} platform={platform} covered={packageDrag || showLinks || onboarding && onboard !== 'leaving'} coverBar={packageDrag ? <span className="package-drop-title">Oink</span> : showLinks ? <Button size="sm" variant="ghost" disabled={applyingLink} onClick={()=>void closeLinks()} leading={<Icon name="arrow-left"/>}>{tr('links|网络链路')}</Button> : onboarding && <OnboardingLanguage value={prefs.prefs.language} leaving={onboard === 'leaving'} onChange={v => prefs.set('language', v)}/>}
+        cover={<>{packageDrag && <PackageDropArea platform={platform}/>}{showLinks ? <NetworkPage devices={devices} dirty={linksDirty} setDirty={setLinksDirty} busy={applyingLink} setBusy={setApplyingLink}/> : onboarding && <Onboarding key={onboardKey} platform={platform} pairing={pairing} perms={permissions} onGrant={grant} onOpenSettings={openPermissionSettings} preferences={prefs} container={winEl} leaving={onboard === 'leaving'} version={state.boot?.version ?? version} connected={devices.some(d => d.group === 'online')} onSkip={finishOnboarding} onFinish={finishOnboarding}/>}</>}
         state={{ maximized, minimized: false, closed: false }} active={windowActive} title={tr('显示器排列')} onMinimize={() => { void windowAction('minimize'); }} onToggleMaximize={() => { void windowAction('toggleMaximize'); }} onClose={() => { void windowAction('close'); }} onActivate={() => { }} navOpen={!remotePaused && navOpen} onSideBlank={clearSelection} onToggleNav={() => { if (remotePaused) return; if (navOpen) clearSelection(); setNavOpen(!navOpen); if (navMode !== 'devices')
-                        setNavMode('devices'); }} pages={{ add: navMode === 'add', settings: navMode === 'settings' }} onSideAction={action => { if (action === 'quit') {
+                        setNavMode('devices'); }} pages={{ add: navMode === 'add', settings: navMode === 'settings' }} onSideAction={action => { if (action === 'links') {
+                        if (!remotePaused) setLinksOpen(true);
+                    } else if (action === 'quit') {
                         if (prefs.prefs.confirmQuit)
                             setQuitAsk(true);
                         else

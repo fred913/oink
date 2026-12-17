@@ -36,6 +36,8 @@ mod tls;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_ports;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_route;
 
 pub use config::{DEFAULT_PORT, MdnsMode, NetworkConfig};
 pub use discovery::Advert as DiscoveryAdvert;

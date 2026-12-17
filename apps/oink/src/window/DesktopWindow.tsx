@@ -46,7 +46,7 @@ export interface DesktopWindowProps {
     covered?: boolean;
     coverBar?: ReactNode;
 }
-export type SideAction = 'settings' | 'add' | 'quit';
+export type SideAction = 'settings' | 'add' | 'links' | 'quit';
 const SIDE_ACTIONS: Array<{
     id: SideAction;
     label: string;
@@ -55,6 +55,7 @@ const SIDE_ACTIONS: Array<{
     { id: 'add', get label() {
             return tr('添加设备');
         }, icon: <Icon name="plus"/> },
+    { id: 'links', get label() { return tr('links|网络链路'); }, icon: <Icon name="link"/> },
     { id: 'settings', get label() {
             return tr('设置');
         }, icon: <Icon name="settings"/> },

@@ -522,6 +522,15 @@ impl AgentApi for RemoteApi {
     fn pause_all(&self, request_id: String) -> ApiResult<crate::device_cards::PauseAllAccepted> {
         self.call(Request::PauseAll { request_id })
     }
+    fn link_topology(&self) -> ApiResult<LinkTopology> {
+        self.call(Request::LinkTopology)
+    }
+    fn set_link_policy(&self, device: DeviceKey, policy: LinkPolicy) -> ApiResult<()> {
+        self.call(Request::SetLinkPolicy { device, policy })
+    }
+    fn switch_link_line(&self, device: DeviceKey, endpoint: std::net::SocketAddrV4) -> ApiResult<()> {
+        self.call(Request::SwitchLinkLine { device, endpoint })
+    }
     fn member_addresses(&self, device: DeviceKey) -> ApiResult<Vec<String>> {
         self.call(Request::MemberAddresses { device })
     }

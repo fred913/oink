@@ -54,7 +54,11 @@ impl Core {
             .iter()
             .filter_map(|(peer, dial)| {
                 dial.request
-                    .filter(|r| *peer != neighbor.device_id && now < r.deadline)
+                    .filter(|r| {
+                        *peer != neighbor.device_id
+                            && self.policies.get(*peer).accepts_relay(neighbor.device_id)
+                            && now < r.deadline
+                    })
                     .map(|r| (*peer, r))
             })
             .collect::<Vec<_>>();
@@ -121,7 +125,11 @@ impl Core {
             .links
             .values()
             .filter(|l| {
-                l.peer.device_id != peer && l.installed && l.state == LinkState::Ready && l.path() == LinkPath::Direct
+                l.peer.device_id != peer
+                    && self.policies.get(peer).accepts_relay(l.peer.device_id)
+                    && l.installed
+                    && l.state == LinkState::Ready
+                    && l.path() == LinkPath::Direct
             })
             .map(|l| l.hop.connection_id)
             .collect();
@@ -146,7 +154,11 @@ impl Core {
         let neighbors: Vec<_> = self
             .links
             .values()
-            .filter(|l| l.path() == LinkPath::Direct && l.state == LinkState::Ready)
+            .filter(|l| {
+                l.path() == LinkPath::Direct
+                    && l.state == LinkState::Ready
+                    && self.policies.get(peer).accepts_relay(l.peer.device_id)
+            })
             .map(|l| l.hop.connection_id)
             .collect();
         for connection in neighbors {
@@ -321,6 +333,7 @@ impl Core {
                         // have nominated the opposite request. The arbiter's
                         // nomination wins; only the arbiter keeps its first pick.
                         || self.arbiter(peer) && self.nominations.contains_key(&peer)
+                        || !self.policies.get(peer).accepts_relay(reservation.relay.device_id)
                         || reservation.source_connection != connection
                         || self.connection_boot(connection) != Some(reservation.relay)
                     {
@@ -469,7 +482,11 @@ impl Core {
                 return;
             };
             let source = request_id.source_boot;
-            if self.policies.single_line(source.device_id).is_some() || self.peer_link(source.device_id).is_some() {
+            let policy = self.policies.get(source.device_id);
+            if !policy.accepts_relay(neighbor.device_id)
+                || self.peer_link(source.device_id).is_some()
+                || (policy != &LinkPolicy::Default && self.dials.get(&source.device_id).is_some_and(|d| d.direct))
+            {
                 self.send(
                     connection,
                     0,

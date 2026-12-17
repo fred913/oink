@@ -6,6 +6,9 @@ use oink_protocol::v1::{
     self, RawValue, dto,
     schema::{WireDto, WireValue},
 };
+// Optional telemetry, retained by v1's extensible LinkFact map.
+// Absence means direction unknown for older observers.
+pub(super) const OUTBOUND: u32 = 0x6f6e6b02;
 /// Telemetry and its sequence do not change configuration, historical metadata,
 /// addresses or layout diagnostics. Compare borrowed fields, including unknown
 /// keys, rather than hashing/encoding/cloning the retained CBOR tree.
@@ -108,6 +111,10 @@ impl Facts {
                     (7, 0u64.write()),
                     (8, link.low_available.write()),
                     (9, link.route_revision.write()),
+                    (
+                        OUTBOUND,
+                        (link.direction == oink_network::link::Direction::Outbound).write(),
+                    ),
                 ]
                 .into();
                 if let Some(hop) = hop {

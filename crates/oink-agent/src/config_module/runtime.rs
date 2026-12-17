@@ -29,6 +29,8 @@ use std::{
 use tokio::sync::{mpsc, watch};
 #[path = "runtime_diagnostics.rs"]
 mod diagnostics;
+#[path = "runtime_links.rs"]
+mod links;
 #[path = "pairing_api.rs"]
 mod pairing_api;
 #[path = "recovery.rs"]

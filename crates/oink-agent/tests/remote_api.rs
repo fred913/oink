@@ -749,6 +749,15 @@ fn remote_pairing_installs_membership_and_fences_prepared_client() {
     // The address editor is local storage access, including when the member is
     // offline; dispatch both commands through real authenticated IPC.
     assert!(!ra.member_addresses(b.id().into()).unwrap().is_empty());
+    use oink_agent::api::{LinkPolicy, NetworkPath};
+    let peer = b.id().into();
+    wait("ready topology over IPC", || {
+        let t = ra.link_topology().unwrap();
+        t.edges.len() == 1
+            && t.edges[0].path == NetworkPath::Direct
+            && t.edges[0].directed
+            && t.peers[&peer].current.is_some()
+    });
     rt.block_on(sb.close());
     rt.block_on(b.shutdown());
     wait("offline member", || {
@@ -758,6 +767,29 @@ fn remote_pairing_installs_membership_and_fences_prepared_client() {
             .iter()
             .any(|m| m.device.id.0 == b.id() && !m.reachable)
     });
+    let endpoint = "192.0.2.7:47470".parse().unwrap();
+    let policy = LinkPolicy::Failover {
+        endpoints: vec![endpoint, "192.0.2.8:47470".parse().unwrap()],
+        hot_standby: true,
+        probe_seconds: 5,
+        failback_seconds: None,
+        relay: None,
+    };
+    ra.set_link_policy(peer, policy.clone()).unwrap();
+    let view = ra.link_topology().unwrap();
+    assert_eq!(view.peers[&peer].policy, policy);
+    assert!(view.edges.is_empty());
+    assert!(matches!(
+        ra.switch_link_line(peer, endpoint),
+        Err(ApiError::InvalidState { .. })
+    ));
+    ra.set_link_policy(peer, LinkPolicy::Single { endpoint }).unwrap();
+    assert_eq!(
+        ra.link_topology().unwrap().peers[&peer].policy,
+        LinkPolicy::Single { endpoint }
+    );
+    ra.set_link_policy(peer, LinkPolicy::Default).unwrap();
+    assert_eq!(ra.link_topology().unwrap().peers[&peer].policy, LinkPolicy::Default);
     ra.set_member_address(b.id().into(), "192.0.2.7:47470".into()).unwrap();
     assert_eq!(ra.member_addresses(b.id().into()).unwrap()[0], "192.0.2.7:47470");
     assert_eq!(

@@ -434,6 +434,15 @@ impl ConfigModule {
     pub fn wake(&self) {
         self.send(|owner| owner.wake());
     }
+    pub fn link_topology(&self) -> ApiResult<crate::api::LinkTopology> {
+        self.call(|owner| owner.link_topology())
+    }
+    pub fn set_link_policy(&self, device: DeviceId, policy: crate::api::LinkPolicy) -> ApiResult<()> {
+        self.call(move |owner| owner.set_link_policy(device, policy))
+    }
+    pub fn switch_link_line(&self, device: DeviceId, endpoint: std::net::SocketAddrV4) -> ApiResult<()> {
+        self.call(move |owner| owner.switch_link_line(device, endpoint))
+    }
     pub fn member_addresses(&self, device: DeviceId) -> ApiResult<Vec<String>> {
         self.call(move |owner| owner.member_addresses(device))
     }

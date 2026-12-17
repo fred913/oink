@@ -2,7 +2,7 @@
 use crate::wire_identity as identity;
 use oink_foundation::{
     DeviceId,
-    session::{Boot, ConnectionId},
+    session::{Boot, ConnectionId, PathId},
 };
 use oink_protocol::v1::{
     self, Message, RawValue,
@@ -12,6 +12,16 @@ use oink_protocol::v1::{
 };
 use std::time::{Duration, Instant};
 
+// Optional, covered by the exact-offer hash. A peer on the old protocol
+// simply ignores this extension and retires its old path on normal timeout.
+const REPLACES: u32 = 0x6f6e6b01;
+const UPGRADE: u32 = 0x6f6e6b03;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Previous {
+    Direct(ConnectionId),
+    Relay(PathId),
+}
 pub const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Only capabilities and media formats implemented by the application are offered.
@@ -129,8 +139,10 @@ pub(crate) struct Bootstrap {
     selected: Option<Selected>,
     complete: bool,
     pub deadline: Instant,
+    pub replaces: Option<Previous>,
 }
 impl Bootstrap {
+    #[cfg(test)]
     pub fn new(
         local: Boot,
         peer: DeviceId,
@@ -138,11 +150,28 @@ impl Bootstrap {
         profile: OfferProfile,
         now: Instant,
     ) -> v1::Result<(Self, Option<Vec<u8>>)> {
+        Self::start(local, peer, connection, profile, now, None)
+    }
+    pub fn start(
+        local: Boot,
+        peer: DeviceId,
+        connection: Option<ConnectionId>,
+        profile: OfferProfile,
+        now: Instant,
+        replaces: Option<Previous>,
+    ) -> v1::Result<(Self, Option<Vec<u8>>)> {
         let local_offer = connection
             .map(|id| {
-                profile
-                    .offer(local, id, None)
-                    .and_then(|o| frame::encode(&Message::ConnectionOffer(o), v1::limits::RELIABLE_FRAME))
+                let mut offer = profile.offer(local, id, None)?;
+                if let Some(previous) = replaces {
+                    offer.edit(|raw| {
+                        match previous {
+                            Previous::Direct(id) => raw.insert(REPLACES, identity::connection(id).write()),
+                            Previous::Relay(id) => raw.insert(UPGRADE, identity::path(id).write()),
+                        };
+                    })?;
+                }
+                frame::encode(&Message::ConnectionOffer(offer), v1::limits::RELIABLE_FRAME)
             })
             .transpose()?;
         Ok((
@@ -156,6 +185,7 @@ impl Bootstrap {
                 selected: None,
                 complete: false,
                 deadline: now + BOOTSTRAP_TIMEOUT,
+                replaces: None,
             },
             local_offer,
         ))
@@ -185,6 +215,16 @@ impl Bootstrap {
                     return Err(v1::ErrorCode::NegotiationMismatch.into());
                 }
                 let mut output = Vec::new();
+                if !self.outbound {
+                    self.replaces = match (offer.raw().get(&REPLACES), offer.raw().get(&UPGRADE)) {
+                        (None, None) => None,
+                        (Some(raw), None) => Some(Previous::Direct(identity::read_connection(
+                            &dto::ConnectionId::read(raw)?,
+                        )?)),
+                        (None, Some(raw)) => Some(Previous::Relay(identity::read_path(&dto::PathId::read(raw)?)?)),
+                        _ => return Err(v1::ErrorCode::NegotiationMismatch.into()),
+                    };
+                }
                 if self.local_offer.is_none() {
                     let local = frame::encode(
                         &Message::ConnectionOffer(self.profile.offer(self.local, connection, None)?),
@@ -265,6 +305,50 @@ mod tests {
         assert_eq!(a.selected().unwrap().negotiated, b.selected().unwrap().negotiated);
         assert!(a.selected().unwrap().agreement.contains("oink.pairing/1"));
         assert!(!a.selected().unwrap().agreement.contains("oink.calibration/1"));
+    }
+    #[test]
+    fn optional_replacement_is_bound_to_the_exact_offer_and_does_not_change_admission() {
+        use oink_foundation::session::BootPair;
+        let now = Instant::now();
+        let id = ConnectionId {
+            initiator_boot: boot(1),
+            random: [4; 16],
+        };
+        let old = ConnectionId {
+            initiator_boot: boot(2),
+            random: [9; 16],
+        };
+        let path = PathId {
+            boot_pair: BootPair::new(boot(1), boot(2)).unwrap(),
+            coordinator_counter: 7,
+        };
+        for previous in [None, Some(Previous::Direct(old)), Some(Previous::Relay(path))] {
+            let (mut a, offer) = Bootstrap::start(
+                boot(1),
+                boot(2).device_id,
+                Some(id),
+                OfferProfile::default(),
+                now,
+                previous,
+            )
+            .unwrap();
+            let offer = offer.unwrap();
+            let Message::ConnectionOffer(dto) = frame::OpaqueFrame::parse_exact(&offer, v1::limits::RELIABLE_FRAME)
+                .unwrap()
+                .decode()
+                .unwrap()
+            else {
+                panic!("expected a connection offer");
+            };
+            assert_eq!(identity::read_connection(&dto.connection_id().unwrap()).unwrap(), id);
+            let (mut b, _) = Bootstrap::new(boot(2), boot(1).device_id, None, OfferProfile::default(), now).unwrap();
+            let replies = b.receive(&offer, now).unwrap();
+            let agree = a.receive(&replies[0], now).unwrap();
+            a.receive(&replies[1], now).unwrap();
+            b.receive(&agree[0], now).unwrap();
+            assert_eq!(b.replaces, previous);
+            assert_eq!(a.selected().unwrap().negotiated, b.selected().unwrap().negotiated);
+        }
     }
     #[test]
     fn wrong_identity_duplicate_offer_and_expired_bootstrap_are_rejected() {

@@ -42,8 +42,8 @@ mod wire;
 
 pub use events::{ConfigEvent, ConfigPort, LinkConnected, ModuleEvent, ModulePort};
 pub use low::{InboundLow, LowError, LowStream};
-pub use policy::LinkPolicies;
-pub use snapshot::{LinkEntry, LinkTable, SchedulerStatus, StreamCounters};
+pub use policy::{LinkPolicies, LinkPolicy};
+pub use snapshot::{LineState, LineStates, LinkEntry, LinkTable, SchedulerStatus, StreamCounters};
 pub use stream::{DatagramError, DatagramRecv, DatagramSend, InboundStream, RecvStream, SendStream, Wake};
 pub use types::*;
 
@@ -358,6 +358,27 @@ impl LinkLayer {
 
     pub fn links(&self) -> Arc<LinkTable> {
         self.0.links.load_full()
+    }
+    pub fn policies(&self) -> Arc<LinkPolicies> {
+        self.0.policies.load_full()
+    }
+    pub fn line_states(&self) -> Arc<LineStates> {
+        self.0.lines.load_full()
+    }
+
+    /// Called by the ordinary configuration owner after durable publication.
+    pub fn apply_policy(&self, peer: DeviceId, policy: LinkPolicy) -> anyhow::Result<()> {
+        policy.validate(self.id(), peer)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.0.send(handle::Command::ApplyPolicy(peer, policy, tx));
+        rx.recv_timeout(Duration::from_secs(2))?;
+        Ok(())
+    }
+    /// Enqueue a fresh authenticated check. The active path is kept on failure.
+    pub fn switch_line(&self, peer: DeviceId, address: SocketAddr) -> anyhow::Result<bool> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.0.send(handle::Command::SwitchLine(peer, address, tx));
+        Ok(rx.recv_timeout(Duration::from_secs(2))?)
     }
     pub fn scheduler(&self) -> Arc<SchedulerStatus> {
         self.0.scheduler.load_full()

@@ -34,6 +34,7 @@ fn heartbeat_samples_export_measurement_age_and_share_the_link_capture_stamp() {
             peer_audio: None,
             state: LinkState::Ready,
             path: LinkPath::Direct,
+            direction: oink_network::link::Direction::Outbound,
             remote_address: Some("127.0.0.1:47470".parse().unwrap()),
             rtt: Some(Duration::from_millis(14)),
             rtt_measured_at: Some(measured_at),

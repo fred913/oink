@@ -902,6 +902,15 @@ impl AgentApi for Node {
     fn pause_all(&self, request_id: String) -> ApiResult<crate::device_cards::PauseAllAccepted> {
         self.pause_all_control(request_id)
     }
+    fn link_topology(&self) -> ApiResult<LinkTopology> {
+        self.link_config()?.link_topology()
+    }
+    fn set_link_policy(&self, device: DeviceKey, policy: LinkPolicy) -> ApiResult<()> {
+        self.link_config()?.set_link_policy(device.0, policy)
+    }
+    fn switch_link_line(&self, device: DeviceKey, endpoint: std::net::SocketAddrV4) -> ApiResult<()> {
+        self.link_config()?.switch_link_line(device.0, endpoint)
+    }
     fn member_addresses(&self, device: DeviceKey) -> ApiResult<Vec<String>> {
         self.link_config()?.member_addresses(device.0)
     }

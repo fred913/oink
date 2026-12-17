@@ -1033,6 +1033,247 @@ async fn late_submit_after_link_loss_is_closed_and_no_code_state_resumes() {
 mod control;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_policy_is_durable_local_and_rejects_non_members_or_failed_writes() {
+    use oink_network::link::{LinkPolicies, LinkPolicy};
+    let nodes = start(same_group(2).into_iter().take(1).collect()).await;
+    let node = &nodes[0];
+    let local = node.identity.id();
+    let peer = identities(2)[1].id();
+    let group = &node.group;
+    group.sleep();
+    let endpoint = "192.0.2.4:47470".parse().unwrap();
+    let policy = LinkPolicy::Single { endpoint };
+    group.set_link_policy(peer, policy.clone()).unwrap();
+    let snapshot = group.link_topology().unwrap();
+    assert_eq!(snapshot.peers[&peer.into()].policy, policy);
+    assert_eq!(snapshot.peers[&peer.into()].current, None);
+    assert!(snapshot.edges.is_empty());
+    assert_eq!(
+        LinkPolicies::load(node.directory.path(), local).unwrap().get(peer),
+        &policy
+    );
+    assert_eq!(group.set_link_policy(local, policy.clone()), Err(ApiError::NotMember));
+    assert_eq!(
+        group.set_link_policy(DeviceId([99; 32]), policy.clone()),
+        Err(ApiError::NotMember)
+    );
+    let missing_relay = LinkPolicy::Failover {
+        endpoints: vec![endpoint],
+        hot_standby: false,
+        probe_seconds: 1,
+        failback_seconds: None,
+        relay: Some(DeviceId([99; 32])),
+    };
+    assert_eq!(group.set_link_policy(peer, missing_relay), Err(ApiError::NotMember));
+    assert!(matches!(
+        group.switch_link_line(peer, endpoint),
+        Err(ApiError::InvalidState { .. })
+    ));
+    let path = node.directory.path().join("link-policies.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        group.set_link_policy(peer, LinkPolicy::Default),
+        Err(ApiError::PersistenceFailed)
+    );
+    assert_eq!(group.link_topology().unwrap().peers[&peer.into()].policy, policy);
+    stop(&nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_policy_three_members_keep_their_direct_edge_when_any_one_stops() {
+    use oink_network::link::LinkPolicy;
+    for removed in 0..3 {
+        let nodes = start(same_group(3)).await;
+        assert!(until(|| ready(&nodes)).await);
+        for (i, node) in nodes.iter().enumerate() {
+            for (j, other) in nodes.iter().enumerate().filter(|(j, _)| *j != i) {
+                let SocketAddr::V4(endpoint) = other.links.local_addr() else {
+                    unreachable!()
+                };
+                let policy = LinkPolicy::Failover {
+                    endpoints: vec![endpoint],
+                    hot_standby: false,
+                    probe_seconds: 1,
+                    failback_seconds: Some(0),
+                    relay: Some(nodes[3 - i - j].identity.id()),
+                };
+                node.group.set_link_policy(other.identity.id(), policy).unwrap();
+            }
+            node.group.call(|owner| owner.publish_facts().map(|_| ())).unwrap();
+        }
+        assert!(
+            until(|| nodes.iter().all(|n| {
+                let view = n.group.link_topology().unwrap();
+                view.edges.len() == 3 && view.edges.iter().all(|edge| edge.directed && edge.via.is_none())
+            }))
+            .await,
+            "complete three-way graph"
+        );
+        if removed == 0 {
+            // An older peer omits direction. Keep mutually confirmed links
+            // undirected and never infer a third-party edge from one report.
+            nodes[0]
+                .group
+                .call(|owner| {
+                    for facts in owner.facts.values_mut() {
+                        let mut links = facts.links().unwrap();
+                        for entry in &mut links.0 {
+                            entry
+                                .edit(|raw| {
+                                    raw.remove(&super::super::facts::OUTBOUND);
+                                })
+                                .unwrap();
+                        }
+                        Arc::make_mut(facts)
+                            .edit(|raw| {
+                                raw.insert(15, links.write());
+                            })
+                            .unwrap();
+                    }
+                    let view = owner.link_topology()?;
+                    assert_eq!(view.edges.len(), 3);
+                    assert_eq!(view.edges.iter().filter(|e| !e.directed).count(), 1);
+                    owner.facts.pop_first().expect("two remote reports");
+                    assert_eq!(owner.link_topology()?.edges.len(), 2);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let survivor = &nodes[(removed + 1) % 3];
+        let peer = nodes[(removed + 2) % 3].identity.id();
+        let before = survivor.links.links().by_peer(peer).unwrap().link;
+        nodes[removed].links.stop().await;
+        assert!(until(|| !survivor.links.links().ready(nodes[removed].identity.id())).await);
+        assert!(survivor.links.links().ready(peer));
+        assert_eq!(survivor.links.links().by_peer(peer).unwrap().link, before);
+        assert_eq!(survivor.group.link_topology().unwrap().edges.len(), 1);
+        for (i, n) in nodes.iter().enumerate() {
+            n.group.stop().await;
+            if i != removed {
+                n.links.stop().await;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_policy_config_owner_recovers_and_fails_over_without_ui_or_external_redial() {
+    use oink_network::{
+        link::{LineState, LinkPolicy},
+        test_route::Route,
+    };
+    let nodes = start(same_group(2)).await;
+    assert!(until(|| ready(&nodes)).await);
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let target = b.identity.id();
+    let primary = Route::to(b.links.local_addr()).await;
+    let (SocketAddr::V4(first), SocketAddr::V4(second)) = (primary.address, b.links.local_addr()) else {
+        unreachable!()
+    };
+    let active = |address| {
+        ready(&nodes)
+            && a.links.links().by_peer(target).is_some_and(|link| {
+                link.remote_address == Some(address) && link.state == oink_network::link::LinkState::Ready
+            })
+    };
+    a.group
+        .set_link_policy(
+            target,
+            LinkPolicy::Failover {
+                endpoints: vec![first, second],
+                hot_standby: true,
+                probe_seconds: 1,
+                failback_seconds: Some(0),
+                relay: None,
+            },
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            until(|| active(primary.address)
+                && a.links.line_states().get(&(target, second.into())) == Some(&LineState::Standby))
+            .await,
+            "owner must return to the preferred path"
+        );
+        primary.up(false);
+        assert!(until(|| active(second.into())).await, "owner must adopt the spare");
+        assert!(until(|| a.links.line_states().get(&(target, first.into())) == Some(&LineState::Unreachable)).await);
+        primary.up(true);
+    }
+    assert!(until(|| active(primary.address)).await);
+    drop(primary);
+    stop(&nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_policy_named_relay_and_manual_direct_recovery() {
+    use oink_network::link::{LineState, LinkPolicy};
+    let nodes = start(same_group(3)).await;
+    assert!(until(|| ready(&nodes)).await);
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let target = b.identity.id();
+    let relay = c.identity.id();
+    let rule = |address| LinkPolicy::Failover {
+        endpoints: vec![address],
+        hot_standby: false,
+        probe_seconds: 1,
+        failback_seconds: None,
+        relay: Some(relay),
+    };
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(dead) = silent.local_addr().unwrap() else {
+        unreachable!()
+    };
+    a.group.set_link_policy(target, rule(dead)).unwrap();
+    assert!(
+        until(|| a
+            .links
+            .links()
+            .by_peer(target)
+            .is_some_and(|l| l.path == LinkPath::Relayed { via: relay } && a.links.links().ready(target)))
+        .await
+    );
+    assert_eq!(
+        a.group.link_topology().unwrap().peers[&target.into()].via,
+        Some(relay.into())
+    );
+    let SocketAddr::V4(live) = b.links.local_addr() else {
+        unreachable!()
+    };
+    a.group.set_link_policy(target, rule(live)).unwrap();
+    assert!(until(|| a.links.line_states().get(&(target, live.into())) == Some(&LineState::Recovered)).await);
+    assert_eq!(
+        a.links.links().by_peer(target).unwrap().path,
+        LinkPath::Relayed { via: relay }
+    );
+    // A background retry on the default peer must not trigger failback.
+    b.links.update_addresses(
+        a.identity.id(),
+        vec![a.links.local_addr(), silent.local_addr().unwrap()],
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        a.links.links().by_peer(target).unwrap().path,
+        LinkPath::Relayed { via: relay }
+    );
+    a.group.switch_link_line(target, live).unwrap();
+    assert!(
+        until(|| a
+            .links
+            .links()
+            .by_peer(target)
+            .is_some_and(|l| l.path == LinkPath::Direct && a.links.links().ready(target)))
+        .await
+    );
+    assert_eq!(
+        a.group.link_topology().unwrap().peers[&target.into()].current,
+        Some(live.into())
+    );
+    stop(&nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_addresses_are_durable_while_disconnected_and_fail_with_typed_errors() {
     // Only the local owner runs: its roster member has no endpoint or live path.
     let nodes = start(same_group(2).into_iter().take(1).collect()).await;
