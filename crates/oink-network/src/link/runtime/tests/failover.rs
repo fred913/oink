@@ -98,6 +98,46 @@ async fn hot_standby_survives_blackhole_and_returns_only_after_stable_probes() {
 }
 
 #[tokio::test]
+async fn warm_third_line_takes_over_without_retrying_an_unreachable_primary() {
+    let (a, mut ac, _) = node().await;
+    let (b, mut bc, _) = node().await;
+    let primary = Route::to(b.local_addr()).await;
+    let second = Route::to(b.local_addr()).await;
+    let third = Route::to(b.local_addr()).await;
+    primary.up(false);
+    a.apply_policy(
+        b.id(),
+        LinkPolicy::Failover {
+            endpoints: vec![v4(primary.address), v4(second.address), v4(third.address)],
+            hot_standby: true,
+            probe_seconds: 30,
+            failback_seconds: Some(1),
+            relay: None,
+        },
+    )
+    .unwrap();
+    let old = dial_path(&a, &b, &mut ac, &mut bc, second.address).await;
+    wait_line(&a, b.id(), primary.address, LineState::Unreachable).await;
+    wait_line(&a, b.id(), third.address, LineState::Standby).await;
+    second.up(false);
+    lost(&mut ac, old).await;
+
+    let before = primary.packets();
+    a.dial(b.id(), vec![], DialMode::All, DialOrigin::BackgroundRetry)
+        .unwrap();
+    let (left, right) = tokio::join!(next_path(&mut ac), next_path(&mut bc));
+    assert_eq!(left.remote_address, Some(third.address));
+    // Once ready, recovery checks on higher-priority addresses should resume.
+    assert_eq!(primary.packets(), before, "retried dead primary before warm spare");
+    a.set_ready(left.link);
+    b.set_ready(right.link);
+    wait_line(&a, b.id(), primary.address, LineState::Unreachable).await;
+    assert!(primary.packets() > before);
+    drop((primary, second, third));
+    tokio::join!(a.stop(), b.stop());
+}
+
+#[tokio::test]
 async fn cold_backup_obeys_order_manual_return_and_live_single_line_edit() {
     let (a, mut ac, _) = node().await;
     let (b, mut bc, _) = node().await;

@@ -13,8 +13,8 @@ struct Warm {
     expires: Instant,
 }
 impl Warm {
-    fn usable(&self, now: Instant) -> bool {
-        now < self.expires && self.connection.close_reason().is_none()
+    fn usable(&self, address: SocketAddr, now: Instant) -> bool {
+        now < self.expires && self.connection.close_reason().is_none() && self.connection.remote_address() == address
     }
 }
 struct Check {
@@ -118,19 +118,29 @@ impl Routes {
     pub(super) fn order(&mut self, addresses: &mut [SocketAddr]) {
         let first = self.prefer.take();
         let last = self.avoid.take();
-        addresses.sort_by_key(|&a| {
+        let now = Instant::now();
+        // Prefer authenticated spares over another timeout on a dead primary.
+        // Sample each live connection once and preserve order within a rank.
+        addresses.sort_by_cached_key(|&a| {
             if Some(a) == first {
                 0
             } else if Some(a) == last {
-                2
-            } else {
+                3
+            } else if self
+                .lines
+                .get(&a)
+                .and_then(|l| l.warm.as_ref())
+                .is_some_and(|w| w.usable(a, now))
+            {
                 1
+            } else {
+                2
             }
         });
     }
     pub(super) fn take(&mut self, address: SocketAddr, now: Instant) -> Option<quinn::Connection> {
         let warm = self.lines.get_mut(&address)?.warm.take()?;
-        warm.usable(now).then_some(warm.connection)
+        warm.usable(address, now).then_some(warm.connection)
     }
     fn ready(&mut self, id: LinkId, current: Option<SocketAddr>, endpoints: &[SocketAddrV4], hot: bool, now: Instant) {
         self.active = Some((id, current));
@@ -232,7 +242,7 @@ impl Network {
             let Some((id, current)) = routes.active else {
                 routes
                     .lines
-                    .retain(|_, line| line.warm.as_ref().is_some_and(|w| w.usable(now)));
+                    .retain(|&addr, line| line.warm.as_ref().is_some_and(|w| w.usable(addr, now)));
                 continue;
             };
             let Some(link) = self.core.links.get(&id) else { continue };
@@ -262,7 +272,7 @@ impl Network {
                 let Some(line) = routes.lines.get_mut(&address) else {
                     continue;
                 };
-                if line.warm.as_ref().is_some_and(|w| !w.usable(now)) {
+                if line.warm.as_ref().is_some_and(|w| !w.usable(address, now)) {
                     line.failed(LineState::Unreachable);
                     line.next = now;
                 }
