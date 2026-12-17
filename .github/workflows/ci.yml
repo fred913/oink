@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      macos_arm64:
+        description: Apple silicon runner image
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
 permissions:
   contents: read
 concurrency:
@@ -26,7 +32,7 @@ jobs:
           # Only Windows x64 and Mac arm64 block a release. Every other target
           # (Mac x64 now, later ones such as Windows arm64) still runs and is
           # reported, but its failure does not fail the run.
-          - os: macos-15
+          - os: ${{ inputs.macos_arm64 == 'macos-26' && 'macos-26' || 'macos-15' }}
             target: aarch64-apple-darwin
             jobs: '2'
             blocking: true
@@ -111,8 +117,9 @@ jobs:
       - name: Packaging pure tests
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then export PATH="/c/Program Files/Git/usr/bin:$PATH"; fi
-          openssl version
+          # Git for Windows can ship OpenSSL 4. Use the runner's separate OpenSSL 3 installation.
+          if [[ "$RUNNER_OS" == Windows ]]; then export PATH="/c/Program Files/OpenSSL/bin:$PATH"; fi
+          python -c "import sys; sys.path.insert(0, 'build-support/update'); import feed; print(feed.openssl(['version']).decode().strip())"
           python -m unittest discover -s packaging/tests -v
       - name: Compile and inspect Windows MSI without installation
         if: runner.os == 'Windows'
