@@ -74,14 +74,17 @@ fn sid() -> io::Result<String> {
     }
 }
 fn create(name: &str) -> io::Result<Arc<File>> {
-    create_for_sid(name, &sid()?)
+    let user = sid()?;
+    create_for_sid(name, &user, &user)
 }
-fn create_for_sid(name: &str, sid: &str) -> io::Result<Arc<File>> {
+fn create_for_sid(name: &str, owner: &str, sid: &str) -> io::Result<Arc<File>> {
     // Exact read/write rights exclude FILE_CREATE_PIPE_INSTANCE (0x4).
     // Medium minimum allows UIAccess backend, normal UI and elevated UI for
     // the SAME SID; NWNR excludes Low. No SYSTEM/Administrators/Everyone ACE.
     // https://learn.microsoft.com/windows/win32/ipc/named-pipe-security-and-access-rights
-    let sddl = wide(&format!("O:{sid}D:P(A;;0x{CLIENT_RIGHTS:x};;;{sid})S:(ML;;NWNR;;;ME)"));
+    let sddl = wide(&format!(
+        "O:{owner}D:P(A;;0x{CLIENT_RIGHTS:x};;;{sid})S:(ML;;NWNR;;;ME)"
+    ));
     // SAFETY: parser-owned descriptor and stack attributes outlive creation.
     unsafe {
         let mut descriptor = ptr::null_mut();
@@ -648,7 +651,9 @@ mod tests {
     #[tokio::test]
     async fn foreign_sid_pipe_is_not_openable_and_server_pid_is_checked() {
         let name = format!(r"\\.\pipe\Oink.Unit.Foreign.{}", std::process::id());
-        let pipe = create_for_sid(&name, "S-1-5-21-1-2-3-1001").unwrap();
+        // An unprivileged process cannot assign ownership to a synthetic
+        // SID. Grant the foreign SID alone the pipe's client rights.
+        let pipe = create_for_sid(&name, &sid().unwrap(), "S-1-5-21-1-2-3-1001").unwrap();
         let name = wide(&name);
         // SAFETY: terminated local test name and existing object only.
         let handle = unsafe {
