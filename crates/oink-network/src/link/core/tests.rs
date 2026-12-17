@@ -1516,6 +1516,41 @@ fn named_relay_waits_for_direct_exhaustion_and_excludes_other_neighbors() {
     assert!(r.nodes[3].transit_paths().is_empty());
 }
 #[test]
+fn incoming_named_relay_cannot_win_the_gap_before_local_redial() {
+    let mut r = Rig::new(3);
+    let (peer, relay, local) = (r.peer(0), r.peer(1), r.peer(2));
+    let rule = LinkPolicy::Failover {
+        endpoints: vec!["127.0.0.1:47470".parse().unwrap()],
+        hot_standby: false,
+        probe_seconds: 1,
+        failback_seconds: None,
+        relay: Some(relay),
+    };
+    r.nodes[2].policies = r.nodes[2].policies.updated(local, peer, rule).unwrap();
+    // The peer can try a relay before our config owner has issued its dial.
+    r.relay();
+    assert!(r.nodes[2].peer_link(peer).is_none(), "no direct attempt yet");
+    r.nodes[2]
+        .dial(peer, vec![], DialMode::All, DialOrigin::Initial, r.now)
+        .unwrap();
+    r.nodes[2].dial_done(peer, r.now);
+    r.pump();
+    let link = r.link(2, 0);
+    assert_eq!(r.nodes[2].links[&link].path(), LinkPath::Relayed { via: relay });
+    r.ready(2, 0);
+
+    // A previous round's failed direct attempt cannot authorize a new
+    // inbound relay while the owner switches back to a preferred path.
+    r.nodes[2].lose(link, LinkLost::ConnectionLost);
+    r.pump();
+    r.nodes[0]
+        .dial(local, vec![], DialMode::All, DialOrigin::BackgroundRetry, r.now)
+        .unwrap();
+    r.pump();
+    assert!(r.nodes[2].peer_link(peer).is_none(), "new round must try direct first");
+}
+
+#[test]
 fn single_line_ignores_discovered_addresses_and_relay_even_after_reconnect() {
     let mut r = Rig::new(3);
     let peer = r.peer(2);

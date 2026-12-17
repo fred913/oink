@@ -12,7 +12,7 @@ use crate::link::control::{
 use oink_foundation::session::{BootPair, ConnectionId, PathId, RouteRevision};
 use relay::{Nomination, PendingRequest, Request, Transit};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::Instant,
 };
 
@@ -152,6 +152,9 @@ pub(super) struct Core {
     candidates: HashMap<ConnectionId, Candidate>,
     choices: HashMap<DeviceId, (Boot, u64)>,
     dials: HashMap<DeviceId, Dial>,
+    // A named relay is eligible only after our own direct attempts fail.
+    // Keep eligibility across a relay search timeout: peers retry out of phase.
+    relay_eligible: HashSet<DeviceId>,
     nominations: HashMap<DeviceId, Nomination>,
     pending_relay: Vec<PendingRequest>,
     pub transit: Vec<Transit>,
@@ -225,6 +228,7 @@ impl Core {
             candidates: HashMap::new(),
             choices: HashMap::new(),
             dials: HashMap::new(),
+            relay_eligible: HashSet::new(),
             nominations: HashMap::new(),
             pending_relay: Vec::new(),
             transit: Vec::new(),
@@ -237,6 +241,7 @@ impl Core {
     pub(super) fn replace_policy(&mut self, peer: DeviceId, policies: LinkPolicies, keep: bool) {
         self.cancel_request(peer);
         self.policies = policies;
+        self.relay_eligible.remove(&peer);
         self.nominations.remove(&peer);
         self.pending_relay
             .retain(|p| p.request.id.source_boot.device_id != peer);
@@ -353,6 +358,7 @@ impl Core {
             return Ok(());
         }
         if direct {
+            self.relay_eligible.remove(&peer);
             self.effects.push_back(Effect::Dial {
                 peer,
                 addresses,
@@ -690,6 +696,7 @@ impl Core {
     }
     fn connected(&mut self, id: LinkId) {
         let peer = self.links[&id].peer.device_id;
+        self.relay_eligible.remove(&peer);
         let direct = self.links[&id].path() == LinkPath::Direct;
         if direct {
             self.cancel_request(peer);

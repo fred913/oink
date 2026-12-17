@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button, Icon, Segmented, Switch } from 'oink-ui';
 import { api } from '../api/client';
 import type { LinkPolicy, LineState, PeerRoutes } from '../api/links';
@@ -90,6 +90,11 @@ export function PolicyEditor({
   const v = pending ?? draft(peer);
   const [error, fail] = useState('');
   const [saved, say] = useState('');
+  useEffect(() => {
+    if (!saved) return;
+    const timer = window.setTimeout(() => say(''), 3000);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
   const relayName = relays.find((d) => d.id === peer.via)?.name;
   const via = peer.via ? tr('links|经 {0} 中继', relayName ?? '—') : null;
   const missing = v.relay && !relays.some((d) => d.id === v.relay);

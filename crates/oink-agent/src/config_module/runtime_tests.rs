@@ -1207,6 +1207,64 @@ async fn link_policy_config_owner_recovers_and_fails_over_without_ui_or_external
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_policy_manual_return_chooses_the_requested_spare_before_any_relay() {
+    use oink_network::{
+        link::{LineState, LinkPolicy},
+        test_route::Route,
+    };
+    let nodes = start(same_group(3)).await;
+    assert!(until(|| ready(&nodes)).await);
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let target = b.identity.id();
+    let relay = c.identity.id();
+    let primary = Route::to(b.links.local_addr()).await;
+    let spare = Route::to(b.links.local_addr()).await;
+    let (SocketAddr::V4(first), SocketAddr::V4(second)) = (primary.address, spare.address) else {
+        unreachable!()
+    };
+    a.group
+        .set_link_policy(
+            target,
+            LinkPolicy::Failover {
+                endpoints: vec![first, second],
+                hot_standby: true,
+                probe_seconds: 1,
+                failback_seconds: None,
+                relay: Some(relay),
+            },
+        )
+        .unwrap();
+    let direct = |address| {
+        ready(&nodes)
+            && a.links
+                .links()
+                .by_peer(target)
+                .is_some_and(|l| l.remote_address == Some(address))
+    };
+    let state = |address, expected| a.links.line_states().get(&(target, address)) == Some(&expected);
+    assert!(until(|| direct(primary.address) && state(spare.address, LineState::Standby)).await);
+    primary.up(false);
+    assert!(until(|| direct(spare.address) && state(primary.address, LineState::Unreachable)).await);
+    primary.up(true);
+    assert!(until(|| direct(spare.address) && state(primary.address, LineState::Recovered)).await);
+    a.group.switch_link_line(target, first).unwrap();
+    assert!(until(|| direct(primary.address) && state(spare.address, LineState::Standby)).await);
+    // Once both addresses actually fail, the same relay must still work.
+    primary.up(false);
+    spare.up(false);
+    assert!(
+        until(|| ready(&nodes)
+            && a.links
+                .links()
+                .by_peer(target)
+                .is_some_and(|l| l.path == LinkPath::Relayed { via: relay }))
+        .await
+    );
+    drop((primary, spare));
+    stop(&nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn link_policy_named_relay_and_manual_direct_recovery() {
     use oink_network::link::{LineState, LinkPolicy};
     let nodes = start(same_group(3)).await;

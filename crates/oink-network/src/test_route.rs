@@ -33,7 +33,13 @@ impl Route {
             let mut client = None;
             let mut packet = [0; 65536];
             loop {
-                let (size, source) = socket.recv_from(&mut packet).await.unwrap();
+                let (size, source) = match socket.recv_from(&mut packet).await {
+                    // A datagram in flight while a Windows test node rebinds can
+                    // report ICMP port unreachable on the next socket read.
+                    #[cfg(windows)]
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    result => result.unwrap(),
+                };
                 let dest = if source == target {
                     client.unwrap()
                 } else {

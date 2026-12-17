@@ -121,6 +121,9 @@ impl Core {
             deadline: now + RELAY_TIMEOUT,
         };
         self.dials.get_mut(&peer).expect("dial").request = Some(request);
+        if self.policies.get(peer).relay().is_some() {
+            self.relay_eligible.insert(peer);
+        }
         let neighbors: Vec<_> = self
             .links
             .values()
@@ -485,7 +488,7 @@ impl Core {
             let policy = self.policies.get(source.device_id);
             if !policy.accepts_relay(neighbor.device_id)
                 || self.peer_link(source.device_id).is_some()
-                || (policy != &LinkPolicy::Default && self.dials.get(&source.device_id).is_some_and(|d| d.direct))
+                || (policy.relay().is_some() && !self.relay_eligible.contains(&source.device_id))
             {
                 self.send(
                     connection,

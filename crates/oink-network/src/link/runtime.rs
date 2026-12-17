@@ -2049,7 +2049,8 @@ impl Network {
                     operation = p.id.map(|id| diagnostics::hex(&id.random)).unwrap_or_default().as_str(),
                     stage = match p.id { None => "instance", Some(id) if !self.core.selected_connection_id(id) => "selection", Some(_) => "quic" },
                     result = "failed", waiting, waiting_on, transport_id = p.connection.stable_id(), remote_address = %p.connection.remote_address(), decision_side = "local", reason = error.as_ref().map_or("timeout", diagnostics::quic_reason),
-                    elapsed_ms = now.saturating_duration_since(p.deadline - DIAL_BUDGET).as_secs_f64() * 1000., error = ?error, "Physical connection ended");
+                    elapsed_ms = now.saturating_duration_since(p.bootstrap.deadline - crate::negotiation::BOOTSTRAP_TIMEOUT).as_secs_f64() * 1000.,
+                    error = ?error, "Physical connection ended");
             }
             self.remove_physical(uid);
             progress = true;
@@ -2307,16 +2308,24 @@ impl Network {
             connection.close(0u32.into(), b"test direct path unavailable");
             return false;
         }
+        let now = Instant::now();
         let Ok((bootstrap, offer)) = crate::negotiation::Bootstrap::start(
             self.core.boot,
             peer,
             id,
             self.profile.clone(),
-            Instant::now(),
+            now,
             self.routes.get(&peer).and_then(|r| r.previous),
         ) else {
             connection.close(4u32.into(), b"invalid local offer");
             return false;
+        };
+        // A warm connection can go silent just before promotion. Bound its
+        // offer/selection wait too, without shortening an inbound standby.
+        let deadline = if id.is_some() && matches!(self.core.policies.get(peer), LinkPolicy::Failover { .. }) {
+            now + failover::LINE_BUDGET
+        } else {
+            bootstrap.deadline
         };
         self.next_uid += 1;
         let uid = self.next_uid;
@@ -2327,7 +2336,7 @@ impl Network {
                 _probe_endpoint: probe_endpoint,
                 peer,
                 id,
-                deadline: bootstrap.deadline,
+                deadline,
                 outbound: id.is_some(),
                 datagram_source_cursor: 0,
                 next_flow: 0,
