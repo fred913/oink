@@ -1,0 +1,104 @@
+name: Oink 307009 for Apple silicon
+on:
+  push:
+    branches: [build/macos-arm64-307009]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-arm64-307009
+  cancel-in-progress: false
+
+jobs:
+  dmg:
+    if: github.repository == 'fred913/oink' && github.ref == 'refs/heads/build/macos-arm64-307009'
+    runs-on: macos-15
+    timeout-minutes: 140
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      MACOSX_DEPLOYMENT_TARGET: '14.2'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      PYTHONUTF8: '1'
+      PRODUCT_SHA: 6faf3c50959efd0c8cf7935202ca5d0391d827a9
+      TREE_SHA256: 005f46777c64bc9c0326b14ac3cde3b500ebab313485179727722fc7f0d8c10e
+    steps:
+      - name: Check out the 307009 product
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          persist-credentials: false
+      - name: Check out the separate local signing tools
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          path: packager
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: '1.99.0'
+          targets: aarch64-apple-darwin
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.6'
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24.14.1'
+          cache: npm
+          cache-dependency-path: product/package-lock.json
+      - name: Verify hardware, product sources and packaging tools
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          diff -qr product/apps packager/apps
+          diff -qr product/build-support packager/build-support
+          test "$(python product/build-support/provenance.py --inventory "$RUNNER_TEMP/source.json")" = "$TREE_SHA256"
+          python -m unittest discover -s packager/packaging/tests -p test_macos_adhoc.py -v
+          npm install --global npm@11.11.0
+          test "$(npm --version)" = 11.11.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: product -> target
+          key: arm64-307009
+          cache-on-failure: true
+      - name: Compile the same build as Windows 307009
+        working-directory: product
+        run: |
+          if ! cargo about --version 2>/dev/null | grep -q '0.9.2$'; then
+            cargo install cargo-about --version 0.9.2 --locked --features cli
+          fi
+          python build-support/build.py --target aarch64-apple-darwin --build 307009 \
+            --source-tree-sha256 "$TREE_SHA256" --source-inventory "$RUNNER_TEMP/source.json" \
+            --symbols-output "$RUNNER_TEMP/package/symbols.noindex"
+      - name: Sign locally and verify the app copied from the disk image
+        working-directory: packager
+        run: |
+          python packaging/macos/build.py --ad-hoc --arch arm64 --build 307009 \
+            --binaries "$GITHUB_WORKSPACE/product/target/aarch64-apple-darwin/release" \
+            --source-tree-sha256 "$TREE_SHA256" --tool-cache "$RUNNER_TEMP/tools" \
+            --output "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/package"
+          shasum -a 256 -c SHA256SUMS
+          cat SHA256SUMS
+          mkdir "$RUNNER_TEMP/install"
+          cp Oink-0.3.7-custom-307009-macos-arm64.dmg release.json "$RUNNER_TEMP/install/"
+          grep '\.dmg$' SHA256SUMS > "$RUNNER_TEMP/install/SHA256SUMS"
+          cp "$GITHUB_WORKSPACE/packager/packaging/macos/INSTALL-307009.txt" "$RUNNER_TEMP/install/"
+      - name: Save the DMG and its verification record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Oink-307009-Apple-silicon-DMG
+          path: ${{ runner.temp }}/install/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+      - name: Save a separate ditto archive for inspection
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Oink-307009-Apple-silicon-app
+          path: ${{ runner.temp }}/package/Oink-0.3.7-custom-307009-macos-arm64.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7

@@ -4,6 +4,7 @@ import plistlib
 import re
 import subprocess
 from signing import private_run, verify_signature
+from adhoc import verify_code
 from provenance import digest, verify_no_builder_paths
 from report_manifest import image_identity
 from localizations import verify_localizations
@@ -11,7 +12,7 @@ from macos_imports import verify_imports
 from versioning import release_version, macos_version_fields
 
 
-def verify_microphone(app, source_tree_sha256, team_id):
+def verify_microphone(app, source_tree_sha256, team_id, *, ad_hoc=False):
     plugin = app / 'Contents/Resources/AudioPlugin/OinkMicrophone.driver'
     plugin_info = plistlib.loads((plugin / 'Contents/Info.plist').read_bytes())
     if (plugin_info.get('CFBundleIdentifier') != 'com.hachiwii.oink.microphone.driver'
@@ -19,7 +20,10 @@ def verify_microphone(app, source_tree_sha256, team_id):
             or plugin_info.get('OinkGitSHA') != source_tree_sha256
             or not re.fullmatch(r'[a-f0-9]{64}', plugin_info.get('OinkPluginVersion', ''))):
         raise RuntimeError('Virtual microphone identity/provenance mismatch')
-    verify_signature(plugin, team_id)
+    if ad_hoc:
+        verify_code(plugin)
+    else:
+        verify_signature(plugin, team_id)
     if not (app / 'Contents/Resources/AudioPlugin/install.sh').is_file():
         raise RuntimeError('Virtual microphone installer missing')
 
@@ -68,7 +72,7 @@ def verify_product_name(bundle, info, name):
 def verify_component_groups(role, entitlements, files_group):
     if 'keychain-access-groups' in entitlements:
         raise RuntimeError('Unexpected restricted Keychain entitlement')
-    expected = [files_group] if role in ('backend', 'file_provider_manager', 'file_provider_extension', 'finder_sync', 'paste_helper') else []
+    expected = [files_group] if files_group and role in ('backend', 'file_provider_manager', 'file_provider_extension', 'finder_sync', 'paste_helper') else []
     if entitlements.get('com.apple.security.application-groups', []) != expected:
         raise RuntimeError('Component App Group isolation mismatch: ' + role)
 
@@ -79,16 +83,16 @@ def verify_manager_signing_identity(details, backend_id):
         raise RuntimeError('File Provider manager must not share backend Keychain signing identity')
 
 
-def verify_app(app, identity, architecture='arm64'):
+def verify_app(app, identity, architecture='arm64', *, ad_hoc=False):
     verify_imports([app], identity['macos_minimum'])
     if any(app.rglob('*.dSYM')) or any(app.rglob('*.pdb')) or any(app.rglob('*.map')):
         raise RuntimeError('Private symbols must not be embedded in the Mac app')
     b, mac = identity['binaries'], identity['macos']
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     verify_product_name(app, info, identity['name'])
-    group = mac['team_id'] + '.' + mac['app_group_suffix']
+    group = None if ad_hoc else mac['team_id'] + '.' + mac['app_group_suffix']
     if (info['CFBundleIdentifier'], info['CFBundleExecutable'], info['LSMinimumSystemVersion'],
-            info[mac['app_group_key']]) != (identity['bundle_id'], b['backend'], '14.2', group):
+            info.get(mac['app_group_key'])) != (identity['bundle_id'], b['backend'], '14.2', group):
         raise RuntimeError('Mac host identity, deployment target or App Group mismatch')
     helper = app / 'Contents/Helpers/Oink.app'
     ui = plistlib.loads((helper / 'Contents/Info.plist').read_bytes())
@@ -97,18 +101,18 @@ def verify_app(app, identity, architecture='arm64'):
         raise RuntimeError('Mac UI bundle identity or deployment target mismatch')
     extension = app / 'Contents/PlugIns' / mac['file_provider_bundle']
     ext_info = plistlib.loads((extension / 'Contents/Info.plist').read_bytes())
-    if ext_info[mac['app_group_key']] != group or ext_info['LSMinimumSystemVersion'] != '14.2':
+    if ext_info.get(mac['app_group_key']) != group or ext_info['LSMinimumSystemVersion'] != '14.2':
         raise RuntimeError('File Provider identity or deployment target mismatch')
     finder = app / 'Contents/PlugIns/OinkFinderSync.appex'
     finder_info = plistlib.loads((finder / 'Contents/Info.plist').read_bytes())
     paste = app / 'Contents/Helpers/OinkPaste.app'
     paste_info = plistlib.loads((paste / 'Contents/Info.plist').read_bytes())
     if (finder_info['CFBundleIdentifier'] != identity['bundle_id'] + '.findersync'
-            or finder_info[mac['app_group_key']] != group
+            or finder_info.get(mac['app_group_key']) != group
             or finder_info['NSExtension']['NSExtensionPointIdentifier'] != 'com.apple.FinderSync'
             or paste_info['CFBundleIdentifier'] != identity['bundle_id'] + '.paste'
             or paste_info['CFBundleExecutable'] != 'OinkPaste'
-            or paste_info[mac['app_group_key']] != group):
+            or paste_info.get(mac['app_group_key']) != group):
         raise RuntimeError('Paste as File shell integration identity mismatch')
     binaries = {role: app / 'Contents/MacOS' / b[role] for role in
                 ('backend', 'agent', 'crash_collector', 'file_provider_manager')}
@@ -118,6 +122,8 @@ def verify_app(app, identity, architecture='arm64'):
                     paste_helper=paste / 'Contents/MacOS/OinkPaste')
     components = []
     for role, binary in binaries.items():
+        if ad_hoc:
+            verify_code(binary)
         signed = private_run('codesign', '-d', '--entitlements', ':-', binary)
         entitlements = plistlib.loads(signed.stdout.encode()) if signed.stdout.strip() else {}
         verify_component_groups(role, entitlements, group)
@@ -170,6 +176,12 @@ def verify_app(app, identity, architecture='arm64'):
         raise RuntimeError('Mac crash report manifest differs from shipped images')
     if (app / 'Contents/Frameworks').exists():
         raise RuntimeError('Mac app must not embed frameworks (Sparkle was removed)')
-    verify_microphone(app, metadata['source_tree_sha256'], mac['team_id'])
-    verify_signature(app, mac['team_id'])
+    if ad_hoc:
+        if metadata['signing'] != 'ad-hoc':
+            raise RuntimeError('Incorrect local signing metadata')
+        verify_microphone(app, metadata['source_tree_sha256'], mac['team_id'], ad_hoc=True)
+        verify_code(app)
+    else:
+        verify_microphone(app, metadata['source_tree_sha256'], mac['team_id'])
+        verify_signature(app, mac['team_id'])
     return components

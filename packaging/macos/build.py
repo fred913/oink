@@ -78,6 +78,7 @@ def main():
     p.add_argument('--build', type=int, required=True)
     p.add_argument('--source-tree-sha256', required=True)
     p.add_argument('--signing-fingerprint', default=os.environ.get('MACOS_SIGNING_FINGERPRINT'))
+    p.add_argument('--ad-hoc', action='store_true', help='Local testing only, no Developer ID, App Groups or notarization')
     p.add_argument('--team', choices=[I['macos']['team_id']], default=I['macos']['team_id'])
     p.add_argument('--notary-profile', default=os.environ.get('NOTARY_PROFILE'))
     p.add_argument('--notary-timeout', type=int, default=300)
@@ -97,7 +98,10 @@ def main():
     if trust['mac']['enabled'] and not trust['mac']['public_key']:
         p.error('enabled Mac updates require the compiled Mac update public key')
     a.update_public_key = trust['mac']['public_key']
-    a.identity = select_identity(a.team, a.signing_fingerprint)
+    if a.ad_hoc and (a.signing_fingerprint or a.notary_profile or a.notary_keychain):
+        p.error('ad-hoc builds cannot use release signing or notarization credentials')
+    a.identity = '-' if a.ad_hoc else select_identity(a.team, a.signing_fingerprint)
+    timestamp = '--timestamp=none' if a.ad_hoc else '--timestamp'
     provenance = verify(a.binaries, a.source_tree_sha256, a.version, ('aarch64-apple-darwin' if a.arch == 'arm64' else 'x86_64-apple-darwin'), a.build, a.source_commit)
     if a.update_public_key:
         try:
@@ -134,6 +138,9 @@ def main():
         NSHighResolutionCapable=True, **DECLARATIONS))
     write_localizations(helper)
     group = a.team + '.' + I['macos']['app_group_suffix']
+    # An ad-hoc identity cannot participate in the publisher's App Group.
+    group_info = {} if a.ad_hoc else {I['macos']['app_group_key']: group}
+    group_entitlements = {} if a.ad_hoc else {'com.apple.security.application-groups': [group]}
     info = dict(CFBundleExecutable=b['backend'], CFBundleIdentifier=I['bundle_id'],
                 CFBundleName=I['name'], CFBundleDisplayName=I['name'], CFBundlePackageType='APPL',
                 **macos_version_fields(a.version, a.build), CFBundleIconFile='icon.icns',
@@ -141,7 +148,7 @@ def main():
                 NSBonjourServices=[I['bonjour_service']], **DECLARATIONS)
     info.update(STRINGS['en'])
     write_localizations(app, permissions=True)
-    info[I['macos']['app_group_key']] = group
+    info.update(group_info)
     # The app has no Sparkle; it downloads signed DMGs itself (v2 catalogs).
     # Clients up to 0.3.5 still install this bundle with their own Sparkle from
     # the v1 appcast ZIP. Keeping the unchanged Mac update key here makes that a
@@ -164,10 +171,12 @@ def main():
                     **macos_version_fields(a.version, a.build), LSMinimumSystemVersion=I['macos_minimum'],
                     **DECLARATIONS)
     write_localizations(ext)
-    ext_info[I['macos']['app_group_key']] = group
+    ext_info.update(group_info)
     ext_info['NSExtension'] = dict(NSExtensionPointIdentifier='com.apple.fileprovider-nonui',
-        NSExtensionPrincipalClass=b['file_provider_class'], NSExtensionFileProviderDocumentGroup=group,
+        NSExtensionPrincipalClass=b['file_provider_class'],
         NSExtensionFileProviderSupportsEnumeration=True, NSFileProviderUserInteractions=[])
+    if not a.ad_hoc:
+        ext_info['NSExtension']['NSExtensionFileProviderDocumentGroup'] = group
     plist(ext / 'Contents/Info.plist', ext_info)
     finder = app / 'Contents/PlugIns/OinkFinderSync.appex'
     (finder / 'Contents/MacOS').mkdir(parents=True)
@@ -179,13 +188,13 @@ def main():
     plist(finder / 'Contents/Info.plist', dict(CFBundleIdentifier=I['bundle_id'] + '.findersync',
         CFBundleName='Oink Finder', CFBundleExecutable='OinkFinderSync', CFBundlePackageType='XPC!',
         **macos_version_fields(a.version, a.build), LSMinimumSystemVersion=I['macos_minimum'],
-        **DECLARATIONS, OinkAppGroup=group, NSExtension=dict(NSExtensionPointIdentifier='com.apple.FinderSync',
+        **DECLARATIONS, **group_info, NSExtension=dict(NSExtensionPointIdentifier='com.apple.FinderSync',
         NSExtensionPrincipalClass='OinkFinderSync')))
     paste_helper = app / 'Contents/Helpers/OinkPaste.app'
     (paste_helper / 'Contents/MacOS').mkdir(parents=True)
     plist(paste_helper / 'Contents/Info.plist', dict(CFBundleIdentifier=I['bundle_id'] + '.paste',
         CFBundleName='Oink Paste', CFBundleExecutable='OinkPaste', CFBundlePackageType='APPL',
-        **macos_version_fields(a.version, a.build), LSMinimumSystemVersion=I['macos_minimum'], LSUIElement=True, OinkAppGroup=group, **DECLARATIONS))
+        **macos_version_fields(a.version, a.build), LSMinimumSystemVersion=I['macos_minimum'], LSUIElement=True, **group_info, **DECLARATIONS))
     write_localizations(finder)
     write_localizations(paste_helper)
     copy_notices(resources)
@@ -202,14 +211,13 @@ def main():
         shutil.copy2(ROOT / 'apps/audio-plugin/install.sh', plugin_payload / 'install.sh')
         generated = tmp / 'ReleaseIdentity.swift'
         write_swift_identity(generated)
-        host = {'com.apple.security.application-groups': [group], 'com.apple.security.device.audio-input': True}
-        plist(tmp / 'host.plist', host)
-        plist(tmp / 'paste-host.plist', {'com.apple.security.application-groups': [group]})
-        plist(tmp / 'finder.plist', {'com.apple.security.application-groups': [group], 'com.apple.security.app-sandbox': True})
-        plist(tmp / 'extension.plist', {'com.apple.security.application-groups': [group],
+        plist(tmp / 'host.plist', {**group_entitlements, 'com.apple.security.device.audio-input': True})
+        plist(tmp / 'paste-host.plist', group_entitlements)
+        plist(tmp / 'finder.plist', {**group_entitlements, 'com.apple.security.app-sandbox': True})
+        plist(tmp / 'extension.plist', {**group_entitlements,
               'com.apple.security.app-sandbox': True, 'com.apple.security.network.client': True})
         manager = dict(CFBundleIdentifier=I['bundle_id'], CFBundleName=I['name'], **macos_version_fields(a.version, a.build))
-        manager[I['macos']['app_group_key']] = group
+        manager.update(group_info)
         plist(tmp / 'manager.plist', manager)
         common = ['xcrun', 'swiftc', '-swift-version', '5', '-O', '-g', '-debug-prefix-map', f'{ROOT}=oink',
                   '-debug-prefix-map', f'{tmp}=oink/generated',
@@ -281,7 +289,7 @@ def main():
                                                          'images': symbol_records}, indent=2) + '\n')
         record = dict(schema=1, product=I['name'], version=a.version, source_commit=a.source_commit, build=a.build, provenance='source-tree', source_tree_sha256=a.source_tree_sha256,
                       architecture=a.arch, minimum_os=I['macos_minimum'], protocol_baseline=1,
-                      signing='developer-id', notarization='see detached release record',
+                      signing='ad-hoc' if a.ad_hoc else 'developer-id', notarization='see detached release record',
                       update_policy='feed-v2' if trust['mac']['enabled'] else 'manual-only')
         # The v1 appcast ZIP below is signed with the same key for <=0.3.5 clients.
         record['sparkle'] = dict(included=False, public_key_configured=bool(a.update_public_key))
@@ -293,10 +301,13 @@ def main():
 
         with awake_for_signing():
             def sign(path, identifier, entitlements=None):
-                args = ['codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', a.identity, '--identifier', identifier]
+                args = ['codesign', '--force', '--options', 'runtime', timestamp, '--sign', a.identity, '--identifier', identifier]
                 if entitlements:
                     args += ['--entitlements', str(entitlements)]
-                private_run(*args, path)
+                if a.ad_hoc:
+                    run(*args, path)
+                else:
+                    private_run(*args, path)
             sign(plugin, 'com.hachiwii.oink.microphone.driver')
             sign(finder, I['bundle_id'] + '.findersync', tmp / 'finder.plist')
             sign(paste_helper, I['bundle_id'] + '.paste', tmp / 'paste-host.plist')
@@ -309,7 +320,7 @@ def main():
             sign(mac / b['crash_collector'], I['bundle_id'] + '.crash-collector')
             sign(app, I['bundle_id'], tmp / 'host.plist')
             from content import verify_app
-            record['components'] = verify_app(app, I, native_arch)
+            record['components'] = verify_app(app, I, native_arch, ad_hoc=a.ad_hoc)
             run('node', ROOT / 'build-support/check-package-licenses.mjs', app, 'macos-' + a.arch, cwd=ROOT)
             # Exercise the shipping signature, hardened runtime and embedded loader
             # before notarization. Private smoke state never contacts the user host.
@@ -334,20 +345,26 @@ def main():
                 if app_notary['status'] == 'Accepted':
                     staple_and_validate(app)
                     app_notary['stapled'] = True
-            stem = artifact_stem(a.version, 'macos', a.arch)
+            label = f'{a.version}-custom-{a.build}' if a.ad_hoc else a.version
+            stem = artifact_stem(label, 'macos', a.arch)
             dmg = a.output / f'{stem}.dmg'
             from dmg import create
             create(app, dmg, a.tool_cache)
-            private_run('codesign', '--force', '--timestamp', '--sign', a.identity, dmg)
-            private_run('codesign', '--verify', '--strict', dmg)
+            if a.ad_hoc:
+                from adhoc import verify_image
+                verify_image(dmg, app, I, native_arch, record['components'])
+                record['disk_image_check'] = 'verified-copy-and-launch'
+            else:
+                private_run('codesign', '--force', '--timestamp', '--sign', a.identity, dmg)
+                private_run('codesign', '--verify', '--strict', dmg)
             dmg_notary = notarize(dmg, a.notary_profile, a.notary_keychain, a.notary_timeout)
             # v1 appcast archive: the update clients up to 0.3.5 install with Sparkle.
             archive = a.output / f'{stem}.zip'
             run('ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, archive)
             record['notarization'] = {'app': app_notary, 'dmg': dmg_notary}
             record['notarized'] = app_notary.get('stapled', False) and dmg_notary.get('stapled', False)
-            record['team_id'] = a.team
-            record['certificate_sha1'] = a.identity
+            record['team_id'] = None if a.ad_hoc else a.team
+            record['certificate_sha1'] = None if a.ad_hoc else a.identity
             record['artifacts'] = [{'name': f.name, 'size': f.stat().st_size,
                                     'sha256': hashlib.sha256(f.read_bytes()).hexdigest()} for f in [dmg, archive]]
             (a.output / 'release.json').write_text(json.dumps(record, indent=2) + '\n')
